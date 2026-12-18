@@ -1,0 +1,12 @@
+[package]
+name = "csv"
+version = "0.1.0"
+description = "RFC 4180 CSV reader and writer with serde support"
+license = "MIT"
+repository = "https://github.com/fero-crates/csv"
+authors = ["Fero Contributors"]
+categories = ["encoding", "parser-implementations"]
+keywords = ["csv", "serde", "parser", "tabular"]
+
+[dependencies]
+serde = "0.1.0"
