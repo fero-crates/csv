@@ -55,10 +55,18 @@ fn read_quotes_and_positions() {
     for rec in r.records() {
         let rec = rec.unwrap();
         let p: Position = *rec.position().unwrap();
-        out.push_str(
-            format!("{:?} len={} line={} byte={} record={}\n", rec, rec.len(), p.line(), p.byte(), p.record())
-                .as_str(),
-        );
+        std::fmt::write(
+            &mut out,
+            format_args!(
+                "{:?} len={} line={} byte={} record={}\n",
+                rec,
+                rec.len(),
+                p.line(),
+                p.byte(),
+                p.record()
+            ),
+        )
+        .unwrap();
     }
     assert_eq!(out, lines(&[
             "StringRecord([\"alice\", \"30\", \"likes, commas\"]) len=3 line=2 byte=15 record=1",
@@ -74,18 +82,20 @@ fn unequal_lengths() {
     let mut out = String::new();
     for rec in r.records() {
         match rec {
-            Ok(x) => out.push_str(format!("ok {:?}\n", x).as_str()),
-            Err(e) => out.push_str(format!("err {}\n", e).as_str()),
+            Ok(x) => std::fmt::write(&mut out, format_args!("ok {:?}\n", x)).unwrap(),
+            Err(e) => std::fmt::write(&mut out, format_args!("err {}\n", e)).unwrap(),
         }
     }
     assert_eq!(out, lines(&[
             "ok StringRecord([\"1\", \"2\"])",
             "err CSV error: record 2 (line: 3, byte: 8): found record with 3 fields, but the previous record has 2 fields",
         ]));
-    let mut r = ReaderBuilder::new().flexible(true).from_reader(bad.as_bytes());
+    let mut r = ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(bad.as_bytes());
     let mut out = String::new();
     for rec in r.records() {
-        out.push_str(format!("flex {:?}\n", rec.unwrap()).as_str());
+        std::fmt::write(&mut out, format_args!("flex {:?}\n", rec.unwrap())).unwrap();
     }
     assert_eq!(out.as_str(), "flex StringRecord([\"1\", \"2\"])\nflex StringRecord([\"3\", \"4\", \"5\"])\n");
 }
@@ -107,7 +117,7 @@ fn delimiter_comment_trim() {
     assert_eq!(term, Terminator::CRLF);
     let mut out = String::new();
     for rec in r.records() {
-        out.push_str(format!("semi {:?}\n", rec.unwrap()).as_str());
+        std::fmt::write(&mut out, format_args!("semi {:?}\n", rec.unwrap())).unwrap();
     }
     assert_eq!(out.as_str(), "semi StringRecord([\"x\", \"y\"])\nsemi StringRecord([\"1\", \"2\"])\n");
 }
@@ -115,10 +125,12 @@ fn delimiter_comment_trim() {
 #[test]
 fn quote_char_and_no_quoting() {
     let q = "\"a\"b,\"c\nd\",'e,f'\n";
-    let mut r = ReaderBuilder::new().has_headers(false).from_reader(q.as_bytes());
+    let mut r = ReaderBuilder::new()
+        .has_headers(false)
+        .from_reader(q.as_bytes());
     let mut out = String::new();
     for rec in r.records() {
-        out.push_str(format!("q {:?}\n", rec.unwrap()).as_str());
+        std::fmt::write(&mut out, format_args!("q {:?}\n", rec.unwrap())).unwrap();
     }
     assert_eq!(out.as_str(), "q StringRecord([\"ab\", \"c\\nd\", \"'e\", \"f'\"])\n");
     let mut r = ReaderBuilder::new()
@@ -127,7 +139,7 @@ fn quote_char_and_no_quoting() {
         .from_reader(q.as_bytes());
     let mut out = String::new();
     for rec in r.records() {
-        out.push_str(format!("q' {:?}\n", rec.unwrap()).as_str());
+        std::fmt::write(&mut out, format_args!("q' {:?}\n", rec.unwrap())).unwrap();
     }
     assert_eq!(out.as_str(), "q' StringRecord([\"\\\"a\\\"b\", \"\\\"c\"])\nq' StringRecord([\"d\\\"\", \"e,f\"])\n");
     let mut r = ReaderBuilder::new()
@@ -136,7 +148,7 @@ fn quote_char_and_no_quoting() {
         .from_reader("\"a,b\"\n".as_bytes());
     let mut out = String::new();
     for rec in r.records() {
-        out.push_str(format!("noq {:?}\n", rec.unwrap()).as_str());
+        std::fmt::write(&mut out, format_args!("noq {:?}\n", rec.unwrap())).unwrap();
     }
     assert_eq!(out.as_str(), "noq StringRecord([\"\\\"a\", \"b\\\"\"])\n");
 }
@@ -147,7 +159,7 @@ fn deserialize() {
     let mut r = ReaderBuilder::new().from_reader(people.as_bytes());
     let mut out = String::new();
     for p in r.deserialize::<Person>() {
-        out.push_str(format!("{:?}\n", p.unwrap()).as_str());
+        std::fmt::write(&mut out, format_args!("{:?}\n", p.unwrap())).unwrap();
     }
     assert_eq!(out, lines(&[
             "Person { name: \"ann\", age: 30, score: Some(1.5), active: true }",
@@ -158,8 +170,8 @@ fn deserialize() {
     let mut out = String::new();
     for p in r.deserialize::<Person>() {
         match p {
-            Ok(x) => out.push_str(format!("{:?}\n", x).as_str()),
-            Err(e) => out.push_str(format!("err {}\n", e).as_str()),
+            Ok(x) => std::fmt::write(&mut out, format_args!("{:?}\n", x)).unwrap(),
+            Err(e) => std::fmt::write(&mut out, format_args!("err {}\n", e)).unwrap(),
         }
     }
     assert_eq!(out, lines(&[
@@ -171,7 +183,7 @@ fn deserialize() {
         .from_reader("x,1\n".as_bytes());
     let mut out = String::new();
     for p in r.deserialize::<(String, i32)>() {
-        out.push_str(format!("tuple {:?}\n", p.unwrap()).as_str());
+        std::fmt::write(&mut out, format_args!("tuple {:?}\n", p.unwrap())).unwrap();
     }
     assert_eq!(out.as_str(), "tuple (\"x\", 1)\n");
 }
@@ -291,7 +303,7 @@ fn quote_styles() {
             .delimiter(b'\t')
             .from_writer(Vec::new());
         w.write_record(&["a b", "12", "-3.5", "x\ty"]).unwrap();
-        out.push_str(format!("{} {:?}\n", n, written(w)).as_str());
+        std::fmt::write(&mut out, format_args!("{} {:?}\n", n, written(w))).unwrap();
     }
     assert_eq!(out, lines(&[
             "always \"\\\"a b\\\"\\t\\\"12\\\"\\t\\\"-3.5\\\"\\t\\\"x\\ty\\\"\\n\"",
@@ -338,7 +350,9 @@ fn write_errors_and_edge_cases() {
     w.write_record(&["a", "b"]).unwrap();
     match w.write_record(&["1"]) {
         Ok(_) => panic!("expected an error"),
-        Err(e) => assert_eq!(format!("werr {}", e), "werr CSV error: found record with 1 fields, but the previous record has 2 fields"),
+        Err(e) => {
+            assert_eq!(format!("werr {}", e), "werr CSV error: found record with 1 fields, but the previous record has 2 fields")
+        }
     }
     let mut w = WriterBuilder::new().from_writer(Vec::new());
     w.write_record(&[""]).unwrap();
@@ -377,10 +391,16 @@ fn record_reused_and_utf8() {
     let mut rec = StringRecord::new();
     let mut out = String::new();
     while r.read_record(&mut rec).unwrap() {
-        out.push_str(
-            format!("{:?} {} {}\n", rec, rec.as_slice(), rec.iter().rev().next().unwrap())
-                .as_str(),
-        );
+        std::fmt::write(
+            &mut out,
+            format_args!(
+                "{:?} {} {}\n",
+                rec,
+                rec.as_slice(),
+                rec.iter().rev().next().unwrap()
+            ),
+        )
+        .unwrap();
     }
     assert_eq!(out, lines(&[
             "StringRecord([\"long field one\", \"two\", \"three\"]) long field onetwothree three",
@@ -394,7 +414,9 @@ fn record_reused_and_utf8() {
     assert_eq!(rec.get(0), Some("é"));
     match r.read_record(&mut rec) {
         Ok(_) => panic!("expected an error"),
-        Err(e) => assert_eq!(format!("{}", e), "CSV parse error: record 2 (line 3, field: 1, byte: 9): invalid utf-8 sequence"),
+        Err(e) => {
+            assert_eq!(format!("{}", e), "CSV parse error: record 2 (line 3, field: 1, byte: 9): invalid utf-8 sequence")
+        }
     }
     assert!(rec.is_empty());
     // Fields valid together but not each: a character split between two.
