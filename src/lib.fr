@@ -1,4 +1,4 @@
-//! Reading and writing CSV, as the csv crate.
+//! Reading and writing CSV.
 //!
 //! [`Reader`] reads records from anything that implements
 //! [`Read`](std::io::Read), and [`Writer`] writes them to anything that
@@ -19,12 +19,9 @@
 //! [`ByteRecord::deserialize`] support zero-copy borrowing (`&'de str` and
 //! `&'de [u8]`) directly from the record. [`Writer::serialize`] does the
 //! reverse for types that implement [`Serialize`](serde::Serialize),
-//! writing a header row of a struct's field names first. The results and error
-//! messages are those of the csv crate 1.4.
+//! writing a header row of a struct's field names first.
 //!
-//! Where fero differs from the crate:
-//!
-//! - A record's [`Position`] is the byte offset and the line of its first byte.
+//! A record's [`Position`] is the byte offset and the line of its first byte.
 //!
 //! # Examples
 //!
@@ -82,17 +79,31 @@
 //! }
 //! ```
 
-use std::{clone::Clone, cmp::{Eq, PartialEq}, convert::{AsRef, From}, default::Default, fmt::{self, Debug, Display, Formatter}, io::{self, Read, Write}, iter::{DoubleEndedIterator, ExactSizeIterator, IntoIterator, Iterator}, marker::{Copy, PhantomData, Sized}, ops::{Drop, Index}, option::Option::{self, None, Some}, string::{String, ToString}, vec::Vec};
+use std::{
+    clone::Clone,
+    cmp::{Eq, PartialEq},
+    convert::{AsRef, From},
+    default::Default,
+    fmt::{self, Debug, Display, Formatter},
+    io::{self, Read, Write},
+    iter::{DoubleEndedIterator, ExactSizeIterator, IntoIterator, Iterator},
+    marker::{Copy, PhantomData, Sized},
+    ops::{Drop, Index},
+    option::Option::{self, None, Some},
+    string::{String, ToString},
+    vec::Vec,
+};
+
 use serde::{
-        de::{
-            self, Deserialize, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess,
-            MapAccess, SeqAccess, VariantAccess, Visitor,
-        },
-        ser::{
-            self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
-            SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
-        },
-    };
+    de::{
+        self, Deserialize, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess,
+        SeqAccess, VariantAccess, Visitor,
+    },
+    ser::{
+        self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+        SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
+    },
+};
 
 // --- Records and positions ---------------------------------------------------
 
@@ -104,9 +115,8 @@ use serde::{
 /// [`StringRecord::position`]), and so do the errors about a record (see
 /// [`Error::position`]).
 ///
-/// The csv crate gives the position its parser state has reached, which
-/// differs after a `\r\n` or a quoted line break; fero gives the record's
-/// true start.
+/// The position always marks the true start of the record, even after a
+/// `\r\n` or a quoted line break.
 ///
 /// # Examples
 ///
@@ -203,9 +213,9 @@ impl Position {
 /// with UTF-8 fields. A record read from a [`Reader`] also carries its
 /// [`Position`].
 ///
-/// As in the crate, the fields are kept one after another in one buffer,
-/// with where each one ends: reading a record into a record that was read
-/// into before (see [`Reader::read_byte_record`]) reuses its memory.
+/// The fields are stored contiguously in a single buffer along with their
+/// ending offsets: reading a record into one that was used before (see
+/// [`Reader::read_byte_record`]) reuses its memory.
 ///
 /// # Examples
 ///
@@ -1517,10 +1527,7 @@ impl ReaderBuilder {
     ///     println!("{:?}", result.unwrap());
     /// }
     /// ```
-    pub fn from_path<P: AsRef<std::path::Path>>(
-        &self,
-        path: P,
-    ) -> Result<Reader<std::fs::File>> {
+    pub fn from_path<P: AsRef<std::path::Path>>(&self, path: P) -> Result<Reader<std::fs::File>> {
         let f = std::fs::File::open(path)?;
         Ok(self.from_reader(f))
     }
@@ -3364,10 +3371,7 @@ impl WriterBuilder {
     /// wtr.write_record(&["a", "b"]).unwrap();
     /// wtr.flush().unwrap();
     /// ```
-    pub fn from_path<P: AsRef<std::path::Path>>(
-        &self,
-        path: P,
-    ) -> Result<Writer<std::fs::File>> {
+    pub fn from_path<P: AsRef<std::path::Path>>(&self, path: P) -> Result<Writer<std::fs::File>> {
         let f = std::fs::File::create(path)?;
         Ok(self.from_writer(f))
     }
@@ -4112,9 +4116,7 @@ impl Serializer for FieldWriter {
         variant: &str,
         _value: &T,
     ) -> Result<String> {
-        Err(not_field(
-            format!("variant {}::{}", name, variant).as_str(),
-        ))
+        Err(not_field(format!("variant {}::{}", name, variant).as_str()))
     }
 
     fn serialize_seq(self, _len: Option<usize>) -> Result<NoCompound> {
@@ -4136,9 +4138,7 @@ impl Serializer for FieldWriter {
         variant: &str,
         _len: usize,
     ) -> Result<NoCompound> {
-        Err(not_field(
-            format!("variant {}::{}", name, variant).as_str(),
-        ))
+        Err(not_field(format!("variant {}::{}", name, variant).as_str()))
     }
 
     fn serialize_map(self, _len: Option<usize>) -> Result<NoCompound> {
@@ -4156,9 +4156,7 @@ impl Serializer for FieldWriter {
         variant: &str,
         _len: usize,
     ) -> Result<NoCompound> {
-        Err(not_field(
-            format!("variant {}::{}", name, variant).as_str(),
-        ))
+        Err(not_field(format!("variant {}::{}", name, variant).as_str()))
     }
 }
 
