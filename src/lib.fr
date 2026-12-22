@@ -1711,12 +1711,9 @@ impl<R: Read> Reader<R> {
         });
         let mut state = S_START;
         loop {
-            let b = match self.next_byte()? {
-                Some(b) => b,
-                None => {
-                    rec.ends.push(rec.buf.len());
-                    break;
-                }
+            let Some(b) = self.next_byte()? else {
+                rec.ends.push(rec.buf.len());
+                break;
             };
             match state {
                 S_START | S_FIELD => {
