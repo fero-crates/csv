@@ -1,8 +1,8 @@
 //! Reading and writing CSV.
 //!
 //! [`Reader`] reads records from anything that implements
-//! [`Read`](std::io::Read), and [`Writer`] writes them to anything that
-//! implements [`Write`](std::io::Write). Both follow RFC 4180 by default
+//! `std::io::Read`, and [`Writer`] writes them to anything that
+//! implements `std::io::Write`. Both follow RFC 4180 by default
 //! (fields separated by `,`, quoted with `"`, a quote inside a quoted field
 //! doubled) and both are configured with a builder: [`ReaderBuilder`] and
 //! [`WriterBuilder`] set the delimiter, the quote and escape characters,
@@ -11,14 +11,14 @@
 //!
 //! A record is read as a [`StringRecord`] (fields that must be UTF-8) or a
 //! [`ByteRecord`] (fields of any bytes), or deserialized into a type that
-//! implements [`Deserialize`](serde::Deserialize) with
+//! implements `serde::Deserialize` with
 //! [`Reader::deserialize`], [`StringRecord::deserialize`] or
 //! [`ByteRecord::deserialize`]: a struct's fields are matched with the header
 //! row by name (by position without headers), and tuples, arrays and `Vec`s
 //! take the fields in order. [`StringRecord::deserialize`] and
 //! [`ByteRecord::deserialize`] support zero-copy borrowing (`&'de str` and
 //! `&'de [u8]`) directly from the record. [`Writer::serialize`] does the
-//! reverse for types that implement [`Serialize`](serde::Serialize),
+//! reverse for types that implement `serde::Serialize`,
 //! writing a header row of a struct's field names first.
 //!
 //! A record's [`Position`] is the byte offset and the line of its first byte.
@@ -1482,7 +1482,7 @@ impl ReaderBuilder {
     /// Builds a [`Reader`] with this configuration that reads from `rdr`.
     ///
     /// The reader is buffered: there is no need to wrap `rdr` in a
-    /// [`BufReader`](std::io::BufReader).
+    /// `std::io::BufReader`.
     ///
     /// # Examples
     ///
@@ -1541,10 +1541,10 @@ impl ReaderBuilder {
 
 /// A CSV reader.
 ///
-/// It reads records from a [`Read`](std::io::Read) as [`StringRecord`]s
+/// It reads records from a `std::io::Read` as [`StringRecord`]s
 /// ([`records`](Reader::records), [`read_record`](Reader::read_record)),
 /// [`ByteRecord`]s ([`byte_records`](Reader::byte_records)) or values of a
-/// type that implements [`DeserializeOwned`](serde::DeserializeOwned)
+/// type that implements `serde::DeserializeOwned`
 /// ([`deserialize`](Reader::deserialize)). By default the first record is
 /// the header row; [`ReaderBuilder`] configures this and the format. Blank
 /// lines are skipped.
@@ -3328,7 +3328,7 @@ impl WriterBuilder {
     /// Builds a [`Writer`] with this configuration that writes to `w`.
     ///
     /// The writer is buffered: there is no need to wrap `w` in a
-    /// [`BufWriter`](std::io::BufWriter). Buffered data is flushed when the
+    /// `std::io::BufWriter`. Buffered data is flushed when the
     /// writer is dropped, though calling [`Writer::flush`] or
     /// [`Writer::into_inner`] lets you handle I/O errors.
     ///
@@ -3379,10 +3379,10 @@ impl WriterBuilder {
 
 /// A CSV writer.
 ///
-/// It writes records to a [`Write`](std::io::Write): lists of fields with
+/// It writes records to a `std::io::Write`: lists of fields with
 /// [`write_record`](Writer::write_record), single fields with
 /// [`write_field`](Writer::write_field), or values of a type that implements
-/// [`Serialize`](serde::Serialize) with
+/// `serde::Serialize` with
 /// [`serialize`](Writer::serialize). Fields are quoted when needed.
 /// [`WriterBuilder`] configures the format.
 ///
