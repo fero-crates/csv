@@ -1,0 +1,1274 @@
+use std::{
+    convert::{AsRef, From},
+    default::Default,
+    io::{self, Read},
+    iter::Iterator,
+    marker::PhantomData,
+    option::Option::{self, None, Some},
+    vec::Vec,
+};
+
+use serde::de::DeserializeOwned;
+
+use crate::{
+    error::{Error, ErrorKind, Result},
+    record::{ByteRecord, Position, StringRecord, utf8_field_error},
+};
+
+/// Which fields a [`Reader`] removes leading and trailing whitespace from
+/// (see [`ReaderBuilder::trim`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trim {
+    /// Nothing is trimmed (the default).
+    None,
+    /// Only the header row's fields are trimmed.
+    Headers,
+    /// Only the fields of the records after the header row are trimmed.
+    Fields,
+    /// All fields are trimmed, the header row's included.
+    All,
+}
+
+/// What ends a record (see [`ReaderBuilder::terminator`] and
+/// [`WriterBuilder::terminator`](crate::WriterBuilder::terminator)).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Terminator {
+    /// `\r`, `\n` or `\r\n` when reading (the reader's default); `\r\n` when
+    /// writing.
+    CRLF,
+    /// The given byte (a writer's default is `Any(b'\n')`).
+    Any(u8),
+}
+
+pub(crate) fn is_term(t: Terminator, b: u8) -> bool {
+    match t {
+        Terminator::CRLF => b == b'\r' || b == b'\n',
+        Terminator::Any(x) => b == x,
+    }
+}
+
+/// Builds a [`Reader`] with a configuration.
+///
+/// The defaults are those of [`Reader::from_reader`]: `,` as the
+/// delimiter, a header row, records of equal lengths, quoting with `"`
+/// (doubled inside a quoted field), no escape character, no comments, no
+/// trimming and `\r`, `\n` or `\r\n` as the terminator.
+///
+/// # Examples
+///
+/// ```
+/// use csv::ReaderBuilder;
+///
+/// let data = "# a comment\nx;y\n1;2\n";
+/// let mut rdr = ReaderBuilder::new()
+///     .delimiter(b';')
+///     .comment(Some(b'#'))
+///     .from_reader(data.as_bytes());
+/// assert_eq!(rdr.headers().unwrap().get(1), Some("y"));
+/// let record = rdr.records().next().unwrap().unwrap();
+/// assert_eq!(record.get(0), Some("1"));
+/// ```
+#[derive(Clone, Debug)]
+pub struct ReaderBuilder {
+    delimiter: u8,
+    has_headers: bool,
+    flexible: bool,
+    quoting: bool,
+    quote: u8,
+    escape: Option<u8>,
+    double_quote: bool,
+    comment: Option<u8>,
+    trim: Trim,
+    terminator: Terminator,
+}
+
+impl Default for ReaderBuilder {
+    fn default() -> ReaderBuilder {
+        ReaderBuilder::new()
+    }
+}
+
+impl ReaderBuilder {
+    /// Creates a builder with the default configuration.
+    pub fn new() -> ReaderBuilder {
+        ReaderBuilder {
+            delimiter: b',',
+            has_headers: true,
+            flexible: false,
+            quoting: true,
+            quote: b'"',
+            escape: None,
+            double_quote: true,
+            comment: None,
+            trim: Trim::None,
+            terminator: Terminator::CRLF,
+        }
+    }
+
+    /// Sets the field delimiter (`b','` by default).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ReaderBuilder;
+    ///
+    /// let mut rdr = ReaderBuilder::new()
+    ///     .delimiter(b'\t')
+    ///     .has_headers(false)
+    ///     .from_reader("a\tb,c\n".as_bytes());
+    /// let record = rdr.records().next().unwrap().unwrap();
+    /// assert_eq!(record.get(1), Some("b,c"));
+    /// ```
+    pub fn delimiter(&mut self, d: u8) -> &mut ReaderBuilder {
+        self.delimiter = d;
+        self
+    }
+
+    /// Sets whether the first record is a header row (`true` by default).
+    ///
+    /// The header row is not returned as a record; it is read by
+    /// [`Reader::headers`], and [`Reader::deserialize`] uses it to match fields
+    /// with a struct's field names. Without it, every row is a record and
+    /// structs take the fields in order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ReaderBuilder;
+    ///
+    /// let mut rdr = ReaderBuilder::new()
+    ///     .has_headers(false)
+    ///     .from_reader("a,b\n1,2\n".as_bytes());
+    /// assert_eq!(rdr.records().count(), 2);
+    /// ```
+    pub fn has_headers(&mut self, yes: bool) -> &mut ReaderBuilder {
+        self.has_headers = yes;
+        self
+    }
+
+    /// Sets whether records may have different numbers of fields (`false` by
+    /// default).
+    ///
+    /// When not flexible, a record whose length differs from the first
+    /// record's is an [`ErrorKind::UnequalLengths`] error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ReaderBuilder;
+    ///
+    /// let data = "a,b\n1\n2,3,4\n";
+    /// let mut rdr = ReaderBuilder::new()
+    ///     .flexible(true)
+    ///     .from_reader(data.as_bytes());
+    /// let lens: Vec<usize> = rdr.records().map(|r| r.unwrap().len()).collect();
+    /// assert_eq!(lens, vec![1, 3]);
+    /// ```
+    pub fn flexible(&mut self, yes: bool) -> &mut ReaderBuilder {
+        self.flexible = yes;
+        self
+    }
+
+    /// Sets whether quotes are special (`true` by default).
+    ///
+    /// When off, a quote character is read as any other byte.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ReaderBuilder;
+    ///
+    /// let mut rdr = ReaderBuilder::new()
+    ///     .quoting(false)
+    ///     .has_headers(false)
+    ///     .from_reader("\"a,b\"\n".as_bytes());
+    /// let record = rdr.records().next().unwrap().unwrap();
+    /// assert_eq!(record.get(0), Some("\"a"));
+    /// assert_eq!(record.get(1), Some("b\""));
+    /// ```
+    pub fn quoting(&mut self, yes: bool) -> &mut ReaderBuilder {
+        self.quoting = yes;
+        self
+    }
+
+    /// Sets the quote character (`b'"'` by default).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ReaderBuilder;
+    ///
+    /// let mut rdr = ReaderBuilder::new()
+    ///     .quote(b'\'')
+    ///     .has_headers(false)
+    ///     .from_reader("'a,b',c\n".as_bytes());
+    /// let record = rdr.records().next().unwrap().unwrap();
+    /// assert_eq!(record.get(0), Some("a,b"));
+    /// ```
+    pub fn quote(&mut self, q: u8) -> &mut ReaderBuilder {
+        self.quote = q;
+        self
+    }
+
+    /// Sets the escape character of quoted fields (`None` by default).
+    ///
+    /// Inside a quoted field, the byte after the escape character is taken as
+    /// it is, so an escaped quote does not end the field. Quotes can still be
+    /// doubled unless [`double_quote`](ReaderBuilder::double_quote) is off.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ReaderBuilder;
+    ///
+    /// let mut rdr = ReaderBuilder::new()
+    ///     .escape(Some(b'\\'))
+    ///     .has_headers(false)
+    ///     .from_reader("\"say \\\"hi\\\"\",x\n".as_bytes());
+    /// let record = rdr.records().next().unwrap().unwrap();
+    /// assert_eq!(record.get(0), Some("say \"hi\""));
+    /// ```
+    pub fn escape(&mut self, e: Option<u8>) -> &mut ReaderBuilder {
+        self.escape = e;
+        self
+    }
+
+    /// Sets whether two quotes in a quoted field are one quote (`true` by
+    /// default).
+    pub fn double_quote(&mut self, yes: bool) -> &mut ReaderBuilder {
+        self.double_quote = yes;
+        self
+    }
+
+    /// Sets the comment character (`None` by default).
+    ///
+    /// A line that starts with it is skipped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ReaderBuilder;
+    ///
+    /// let data = "a,b\n#1,2\n3,4\n";
+    /// let mut rdr = ReaderBuilder::new()
+    ///     .comment(Some(b'#'))
+    ///     .from_reader(data.as_bytes());
+    /// let record = rdr.records().next().unwrap().unwrap();
+    /// assert_eq!(record.get(0), Some("3"));
+    /// ```
+    pub fn comment(&mut self, c: Option<u8>) -> &mut ReaderBuilder {
+        self.comment = c;
+        self
+    }
+
+    /// Sets which fields lose their leading and trailing whitespace
+    /// ([`Trim::None`] by default).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::{ReaderBuilder, Trim};
+    ///
+    /// let data = " name , age \n ann , 30 \n";
+    /// let mut rdr = ReaderBuilder::new()
+    ///     .trim(Trim::All)
+    ///     .from_reader(data.as_bytes());
+    /// assert_eq!(rdr.headers().unwrap().get(0), Some("name"));
+    /// let record = rdr.records().next().unwrap().unwrap();
+    /// assert_eq!(record.get(1), Some("30"));
+    /// ```
+    pub fn trim(&mut self, t: Trim) -> &mut ReaderBuilder {
+        self.trim = t;
+        self
+    }
+
+    /// Sets what ends a record ([`Terminator::CRLF`] by default: `\r`, `\n` or
+    /// `\r\n`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::{ReaderBuilder, Terminator};
+    ///
+    /// let mut rdr = ReaderBuilder::new()
+    ///     .terminator(Terminator::Any(b';'))
+    ///     .has_headers(false)
+    ///     .from_reader("a,b;c,d;".as_bytes());
+    /// assert_eq!(rdr.records().count(), 2);
+    /// ```
+    pub fn terminator(&mut self, t: Terminator) -> &mut ReaderBuilder {
+        self.terminator = t;
+        self
+    }
+
+    /// Builds a [`Reader`] with this configuration that reads from `rdr`.
+    ///
+    /// The reader is buffered: there is no need to wrap `rdr` in a
+    /// `std::io::BufReader`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ReaderBuilder;
+    ///
+    /// let mut rdr = ReaderBuilder::new().from_reader("a\n1\n".as_bytes());
+    /// assert_eq!(rdr.records().count(), 1);
+    /// ```
+    pub fn from_reader<R: Read>(&self, rdr: R) -> Reader<R> {
+        let mut buf = Vec::new();
+        buf.resize(32768, 0);
+        Reader {
+            cfg: self.clone(),
+            rdr,
+            buf,
+            bpos: 0,
+            blen: 0,
+            eof: false,
+            byte: 0,
+            line: 1,
+            record: 0,
+            prev_cr: false,
+            byte_headers: None,
+            string_headers: None,
+            empty_headers: StringRecord::new(),
+            headers_read: false,
+            first_len: None,
+            done: false,
+        }
+    }
+
+    /// Builds a [`Reader`] with this configuration that reads the file at
+    /// `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ErrorKind::Io`] error if the file cannot be opened.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use csv::ReaderBuilder;
+    ///
+    /// let mut rdr = ReaderBuilder::new()
+    ///     .delimiter(b';')
+    ///     .from_path("data.csv")
+    ///     .unwrap();
+    /// for result in rdr.records() {
+    ///     println!("{:?}", result.unwrap());
+    /// }
+    /// ```
+    pub fn from_path<P: AsRef<std::path::Path>>(&self, path: P) -> Result<Reader<std::fs::File>> {
+        let f = std::fs::File::open(path)?;
+        Ok(self.from_reader(f))
+    }
+}
+
+/// A CSV reader.
+///
+/// It reads records from a `std::io::Read` as [`StringRecord`]s
+/// ([`records`](Reader::records), [`read_record`](Reader::read_record)),
+/// [`ByteRecord`]s ([`byte_records`](Reader::byte_records)) or values of a
+/// type that implements `serde::DeserializeOwned`
+/// ([`deserialize`](Reader::deserialize)). By default the first record is
+/// the header row; [`ReaderBuilder`] configures this and the format. Blank
+/// lines are skipped.
+///
+/// # Examples
+///
+/// ```
+/// use csv::Reader;
+///
+/// let data = "name,age\nann,30\nben,40\n";
+/// let mut rdr = Reader::from_reader(data.as_bytes());
+/// let mut total = 0;
+/// for result in rdr.records() {
+///     let record = result.unwrap();
+///     total += record.get(1).unwrap().parse::<u32>().unwrap();
+/// }
+/// assert_eq!(total, 70);
+/// ```
+pub struct Reader<R: Read> {
+    cfg: ReaderBuilder,
+    rdr: R,
+    buf: Vec<u8>,
+    bpos: usize,
+    blen: usize,
+    eof: bool,
+    // The position of the next byte.
+    byte: u64,
+    line: u64,
+    record: u64,
+    prev_cr: bool,
+    byte_headers: Option<ByteRecord>,
+    string_headers: Option<StringRecord>,
+    empty_headers: StringRecord,
+    headers_read: bool,
+    first_len: Option<u64>,
+    done: bool,
+}
+
+impl Reader<std::fs::File> {
+    /// Creates a reader with the default configuration that reads the file at
+    /// `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ErrorKind::Io`] error if the file cannot be opened.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use csv::Reader;
+    ///
+    /// let mut rdr = Reader::from_path("people.csv").unwrap();
+    /// for result in rdr.records() {
+    ///     let record = result.unwrap();
+    ///     println!("{:?}", record);
+    /// }
+    /// ```
+    pub fn from_path<P: AsRef<std::path::Path>>(path: P) -> Result<Reader<std::fs::File>> {
+        ReaderBuilder::new().from_path(path)
+    }
+}
+
+const S_START: u8 = 0;
+const S_FIELD: u8 = 1;
+const S_QUOTED: u8 = 2;
+const S_QUOTE_IN_QUOTED: u8 = 3;
+const S_ESCAPE: u8 = 4;
+
+impl<R: Read> Reader<R> {
+    /// Creates a reader with the default configuration that reads from `rdr`.
+    ///
+    /// Use [`ReaderBuilder`] for another configuration. The reader is
+    /// buffered.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Reader;
+    ///
+    /// let mut rdr = Reader::from_reader("a,b\n1,2\n".as_bytes());
+    /// let record = rdr.records().next().unwrap().unwrap();
+    /// assert_eq!(record.get(1), Some("2"));
+    /// ```
+    pub fn from_reader(rdr: R) -> Reader<R> {
+        ReaderBuilder::new().from_reader(rdr)
+    }
+
+    fn fill_buf(&mut self) -> Result<bool> {
+        if self.bpos < self.blen {
+            return Ok(true);
+        }
+        if self.eof {
+            return Ok(false);
+        }
+        loop {
+            match self.rdr.read(self.buf.as_mut_slice()) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(false);
+                }
+                Ok(n) => {
+                    self.bpos = 0;
+                    self.blen = n;
+                    return Ok(true);
+                }
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(Error::from(e));
+                }
+            }
+        }
+    }
+
+    fn next_byte(&mut self) -> Result<Option<u8>> {
+        if !self.fill_buf()? {
+            return Ok(None);
+        }
+        let b = self.buf[self.bpos];
+        self.bpos += 1;
+        self.byte += 1;
+        if b == b'\r' {
+            self.line += 1;
+            self.prev_cr = true;
+        } else if b == b'\n' {
+            if !self.prev_cr {
+                self.line += 1;
+            }
+            self.prev_cr = false;
+        } else {
+            self.prev_cr = false;
+        }
+        Ok(Some(b))
+    }
+
+    fn peek_byte(&mut self) -> Result<Option<u8>> {
+        if !self.fill_buf()? {
+            return Ok(None);
+        }
+        Ok(Some(self.buf[self.bpos]))
+    }
+
+    // The next record's raw fields (false at the end).
+    fn raw_record(&mut self, rec: &mut ByteRecord) -> Result<bool> {
+        rec.clear();
+        let term = self.cfg.terminator;
+        let comment = self.cfg.comment;
+        let quoting = self.cfg.quoting;
+        let quote = self.cfg.quote;
+        let delimiter = self.cfg.delimiter;
+        let escape = self.cfg.escape;
+        let double_quote = self.cfg.double_quote;
+        // Blank lines and comment lines.
+        loop {
+            match self.peek_byte()? {
+                None => return Ok(false),
+                Some(b) => {
+                    if is_term(term, b) {
+                        self.next_byte()?;
+                        continue;
+                    }
+                    if Some(b) == comment {
+                        loop {
+                            match self.next_byte()? {
+                                None => return Ok(false),
+                                Some(c) => {
+                                    if c == b'\n' || is_term(term, c) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        rec.pos = Some(Position {
+            byte: self.byte,
+            line: self.line,
+            record: self.record,
+        });
+        let mut state = S_START;
+        loop {
+            let Some(b) = self.next_byte()? else {
+                rec.ends.push(rec.buf.len());
+                break;
+            };
+            match state {
+                S_START | S_FIELD => {
+                    if state == S_START && quoting && b == quote {
+                        state = S_QUOTED;
+                    } else if b == delimiter {
+                        rec.ends.push(rec.buf.len());
+                        state = S_START;
+                    } else if is_term(term, b) {
+                        rec.ends.push(rec.buf.len());
+                        if term == Terminator::CRLF
+                            && b == b'\r'
+                            && self.peek_byte()? == Some(b'\n')
+                        {
+                            self.next_byte()?;
+                        }
+                        break;
+                    } else {
+                        rec.buf.push(b);
+                        state = S_FIELD;
+                    }
+                }
+                S_QUOTED => {
+                    if b == quote {
+                        state = S_QUOTE_IN_QUOTED;
+                    } else if escape == Some(b) {
+                        state = S_ESCAPE;
+                    } else {
+                        rec.buf.push(b);
+                    }
+                }
+                S_ESCAPE => {
+                    rec.buf.push(b);
+                    state = S_QUOTED;
+                }
+                _ => {
+                    // After a quote in a quoted field.
+                    if double_quote && b == quote {
+                        rec.buf.push(b);
+                        state = S_QUOTED;
+                    } else if b == delimiter {
+                        rec.ends.push(rec.buf.len());
+                        state = S_START;
+                    } else if is_term(term, b) {
+                        rec.ends.push(rec.buf.len());
+                        if term == Terminator::CRLF
+                            && b == b'\r'
+                            && self.peek_byte()? == Some(b'\n')
+                        {
+                            self.next_byte()?;
+                        }
+                        break;
+                    } else {
+                        rec.buf.push(b);
+                        state = S_FIELD;
+                    }
+                }
+            }
+        }
+        self.record += 1;
+        Ok(true)
+    }
+
+    // A record checked for its length.
+    fn read_checked(&mut self, rec: &mut ByteRecord) -> Result<bool> {
+        if self.done {
+            return Ok(false);
+        }
+        if !self.raw_record(rec)? {
+            self.done = true;
+            return Ok(false);
+        }
+        let n = rec.len() as u64;
+        match self.first_len {
+            None => self.first_len = Some(n),
+            Some(e) => {
+                if e != n && !self.cfg.flexible {
+                    return Err(Error {
+                        kind: ErrorKind::UnequalLengths {
+                            pos: rec.pos,
+                            expected_len: e,
+                            len: n,
+                        },
+                    });
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    // The next record into rec, checked to be UTF-8 (rec is left empty if it
+    // is not) and trimmed as configured.
+    fn read_string_record(&mut self, rec: &mut StringRecord) -> Result<bool> {
+        match self.read_checked(&mut rec.rec) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(e) => {
+                rec.rec.clear();
+                return Err(e);
+            }
+        }
+        match utf8_field_error(&rec.rec) {
+            Some(field) => {
+                rec.rec.clear();
+                Err(Error {
+                    kind: ErrorKind::Utf8 {
+                        pos: rec.rec.pos,
+                        field,
+                    },
+                })
+            }
+            None => {
+                let t = self.cfg.trim;
+                if t == Trim::All || t == Trim::Fields {
+                    rec.trim();
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn ensure_byte_headers(&mut self) -> Result<()> {
+        if self.headers_read {
+            return Ok(());
+        }
+        self.headers_read = true;
+        if !self.cfg.has_headers {
+            return Ok(());
+        }
+        let mut r = ByteRecord::new();
+        if self.read_checked(&mut r)? {
+            let t = self.cfg.trim;
+            if t == Trim::All || t == Trim::Headers {
+                r.trim();
+            }
+            self.byte_headers = Some(r);
+        }
+        Ok(())
+    }
+
+    fn ensure_string_headers(&mut self) -> Result<()> {
+        self.ensure_byte_headers()?;
+        if self.string_headers.is_none() {
+            if let Some(bh) = &self.byte_headers {
+                match StringRecord::from_byte_record(bh.clone()) {
+                    Ok(mut sr) => {
+                        let t = self.cfg.trim;
+                        if t == Trim::All || t == Trim::Headers {
+                            sr.trim();
+                        }
+                        self.string_headers = Some(sr);
+                    }
+                    Err(e) => {
+                        return Err(Error {
+                            kind: ErrorKind::Utf8 {
+                                pos: bh.pos,
+                                field: e.field(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a reference to the header row, reading it if no record has been
+    /// read yet.
+    ///
+    /// It is empty if the input is empty or, unless
+    /// [`set_headers`](Reader::set_headers) was called, if the reader has no
+    /// header row ([`ReaderBuilder::has_headers`] off).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the header row cannot be read: an I/O error, or a
+    /// header row that is not UTF-8.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Reader;
+    ///
+    /// let mut rdr = Reader::from_reader("city,pop\nOslo,700000\n".as_bytes());
+    /// let headers = rdr.headers().unwrap();
+    /// let names: Vec<&str> = headers.iter().collect();
+    /// assert_eq!(names, vec!["city", "pop"]);
+    /// // Reading the headers does not take a record away.
+    /// assert_eq!(rdr.records().count(), 1);
+    /// ```
+    pub fn headers(&mut self) -> Result<&StringRecord> {
+        if !self.headers_read && !self.cfg.has_headers {
+            return Ok(&self.empty_headers);
+        }
+        self.ensure_string_headers()?;
+        match &self.string_headers {
+            Some(h) => Ok(h),
+            None => Ok(&self.empty_headers),
+        }
+    }
+
+    /// Returns a reference to the header row as a [`ByteRecord`] (see
+    /// [`headers`](Reader::headers)).
+    ///
+    /// Unlike [`headers`](Reader::headers), this succeeds even when the header
+    /// row contains non-UTF-8 bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the header row cannot be read due to an I/O error.
+    pub fn byte_headers(&mut self) -> Result<&ByteRecord> {
+        if !self.headers_read && !self.cfg.has_headers {
+            return Ok(self.empty_headers.as_byte_record());
+        }
+        self.ensure_byte_headers()?;
+        match &self.byte_headers {
+            Some(h) => Ok(h),
+            None => Ok(self.empty_headers.as_byte_record()),
+        }
+    }
+
+    /// Sets the header row used by [`deserialize`](Reader::deserialize) and
+    /// returned by [`headers`](Reader::headers).
+    ///
+    /// If no record has been read yet, the first row is then not taken as a
+    /// header row: it is read as a record.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::{ReaderBuilder, StringRecord};
+    /// use serde::Deserialize;
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Point {
+    ///     y: i32,
+    ///     x: i32,
+    /// }
+    ///
+    /// let mut rdr = ReaderBuilder::new()
+    ///     .has_headers(false)
+    ///     .from_reader("1,2\n".as_bytes());
+    /// rdr.set_headers(StringRecord::from(vec!["x", "y"]));
+    /// let p = rdr.deserialize::<Point>().next().unwrap().unwrap();
+    /// assert_eq!((p.x, p.y), (1, 2));
+    /// ```
+    pub fn set_headers(&mut self, h: StringRecord) {
+        self.headers_read = true;
+        self.byte_headers = Some(h.as_byte_record().clone());
+        self.string_headers = Some(h);
+    }
+
+    /// Returns `true` if the first record is read as a header row (see
+    /// [`ReaderBuilder::has_headers`]).
+    pub fn has_headers(&self) -> bool {
+        self.cfg.has_headers
+    }
+
+    /// Reads the next record into `rec`, returning `false` at the end of the
+    /// input.
+    ///
+    /// The header row, if any, is skipped. The record's fields are replaced
+    /// in place: reading every record into one record allocates nothing once
+    /// its buffer has grown to fit the longest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on an I/O error, a field that is not UTF-8, or a record
+    /// of another length than the first (unless flexible).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::{Reader, StringRecord};
+    ///
+    /// let mut rdr = Reader::from_reader("n\n1\n2\n".as_bytes());
+    /// let mut record = StringRecord::new();
+    /// let mut sum = 0;
+    /// while rdr.read_record(&mut record).unwrap() {
+    ///     sum += record.get(0).unwrap().parse::<i32>().unwrap();
+    /// }
+    /// assert_eq!(sum, 3);
+    /// ```
+    pub fn read_record(&mut self, rec: &mut StringRecord) -> Result<bool> {
+        self.ensure_string_headers()?;
+        self.read_string_record(rec)
+    }
+
+    /// Reads the next record into `rec` as bytes, returning `false` at the end
+    /// of the input.
+    ///
+    /// The header row, if any, is skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on an I/O error or a record of another length than the
+    /// first (unless flexible).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::{ByteRecord, Reader};
+    ///
+    /// let mut rdr = Reader::from_reader("h\nabc\n".as_bytes());
+    /// let mut record = ByteRecord::new();
+    /// assert!(rdr.read_byte_record(&mut record).unwrap());
+    /// assert_eq!(record.get(0), Some(&b"abc"[..]));
+    /// assert!(!rdr.read_byte_record(&mut record).unwrap());
+    /// ```
+    pub fn read_byte_record(&mut self, rec: &mut ByteRecord) -> Result<bool> {
+        self.ensure_byte_headers()?;
+        if !self.read_checked(rec)? {
+            return Ok(false);
+        }
+        let t = self.cfg.trim;
+        if t == Trim::All || t == Trim::Fields {
+            rec.trim();
+        }
+        Ok(true)
+    }
+
+    /// Returns an iterator over the records after the header row, as
+    /// [`StringRecord`]s.
+    ///
+    /// Each item is a `Result`: see [`read_record`](Reader::read_record) for
+    /// the errors.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Reader;
+    ///
+    /// let mut rdr = Reader::from_reader("a,b\n1,2\n3,4\n".as_bytes());
+    /// let firsts: Vec<String> = rdr
+    ///     .records()
+    ///     .map(|r| r.unwrap().get(0).unwrap().to_string())
+    ///     .collect();
+    /// assert_eq!(firsts, vec![String::from("1"), String::from("3")]);
+    /// ```
+    pub fn records(&mut self) -> StringRecordsIter<'_, R> {
+        StringRecordsIter { r: self }
+    }
+
+    /// Returns an iterator over the records after the header row, consuming the
+    /// reader.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Reader;
+    ///
+    /// let records = Reader::from_reader("a\n1\n2\n".as_bytes()).into_records();
+    /// assert_eq!(records.count(), 2);
+    /// ```
+    pub fn into_records(self) -> StringRecordsIntoIter<R> {
+        StringRecordsIntoIter { r: self }
+    }
+
+    /// Returns an iterator over the records after the header row, as
+    /// [`ByteRecord`]s.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Reader;
+    ///
+    /// let mut rdr = Reader::from_reader("a\nx\n".as_bytes());
+    /// let record = rdr.byte_records().next().unwrap().unwrap();
+    /// assert_eq!(record.get(0), Some(&b"x"[..]));
+    /// ```
+    pub fn byte_records(&mut self) -> ByteRecordsIter<'_, R> {
+        ByteRecordsIter { r: self }
+    }
+
+    /// Returns an iterator over the records after the header row as
+    /// [`ByteRecord`]s, consuming the reader.
+    pub fn into_byte_records(self) -> ByteRecordsIntoIter<R> {
+        ByteRecordsIntoIter { r: self }
+    }
+
+    /// Returns an iterator over the records after the header row, each
+    /// deserialized into a `D`.
+    ///
+    /// A struct's fields are matched with the header row by name (by position
+    /// without a header row); tuples, arrays and `Vec`s take the fields in
+    /// order; a type that is not a sequence takes the first field. An empty
+    /// field is `None` for an `Option`. Numbers and booleans are parsed from
+    /// the field's text.
+    ///
+    /// For zero-copy deserialization into types borrowing `&'de str` or
+    /// `&'de [u8]`, read records with [`read_record`](Reader::read_record) or
+    /// [`read_byte_record`](Reader::read_byte_record) and call
+    /// [`StringRecord::deserialize`] or [`ByteRecord::deserialize`].
+    ///
+    /// # Errors
+    ///
+    /// Each item is an error when the record cannot be read (see
+    /// [`read_record`](Reader::read_record)) or does not fit `D`
+    /// ([`ErrorKind::Deserialize`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Reader;
+    /// use serde::Deserialize;
+    ///
+    /// #[derive(Debug, Deserialize, PartialEq)]
+    /// struct Record {
+    ///     city: String,
+    ///     pop: u64,
+    ///     note: Option<String>,
+    /// }
+    ///
+    /// let data = "pop,city,note\n700000,Oslo,\n";
+    /// let mut rdr = Reader::from_reader(data.as_bytes());
+    /// let r = rdr.deserialize::<Record>().next().unwrap().unwrap();
+    /// assert_eq!(r, Record {
+    ///         city: "Oslo".to_string(),
+    ///         pop: 700000,
+    ///         note: None,
+    ///     });
+    ///
+    /// let mut rdr = Reader::from_reader(data.as_bytes());
+    /// let t = rdr.deserialize::<(u64, String)>().next().unwrap().unwrap();
+    /// assert_eq!(t, (700000, "Oslo".to_string()));
+    /// ```
+    pub fn deserialize<D: DeserializeOwned>(&mut self) -> DeserializeRecordsIter<'_, R, D> {
+        DeserializeRecordsIter {
+            r: self,
+            rec: StringRecord::new(),
+            t: PhantomData,
+        }
+    }
+
+    /// Returns an iterator over the records after the header row deserialized
+    /// into values of type `D`, consuming the reader.
+    pub fn into_deserialize<D: DeserializeOwned>(self) -> DeserializeRecordsIntoIter<R, D> {
+        DeserializeRecordsIntoIter {
+            r: self,
+            rec: StringRecord::new(),
+            t: PhantomData,
+        }
+    }
+
+    /// Returns the position the reader has reached: that of the byte after the
+    /// last record read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::{Reader, StringRecord};
+    ///
+    /// let mut rdr = Reader::from_reader("a,b\n1,2\n".as_bytes());
+    /// assert_eq!(rdr.position().byte(), 0);
+    /// let mut record = StringRecord::new();
+    /// rdr.read_record(&mut record).unwrap();
+    /// assert_eq!(rdr.position().byte(), 8);
+    /// assert_eq!(rdr.position().line(), 3);
+    /// ```
+    pub fn position(&self) -> Position {
+        Position {
+            byte: self.byte,
+            line: self.line,
+            record: self.record,
+        }
+    }
+
+    /// Returns `true` once the reader has reached the end of the input.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::{Reader, StringRecord};
+    ///
+    /// let mut rdr = Reader::from_reader("a\n1\n".as_bytes());
+    /// let mut record = StringRecord::new();
+    /// assert!(rdr.read_record(&mut record).unwrap());
+    /// assert!(!rdr.is_done());
+    /// assert!(!rdr.read_record(&mut record).unwrap());
+    /// assert!(rdr.is_done());
+    /// ```
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Returns a reference to the underlying reader.
+    pub fn get_ref(&self) -> &R {
+        &self.rdr
+    }
+
+    /// Returns a mutable reference to the underlying reader.
+    ///
+    /// Reading from it directly skips data the CSV reader has not buffered.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.rdr
+    }
+
+    /// Returns the underlying reader, consuming the CSV reader (data it has
+    /// buffered is lost).
+    pub fn into_inner(self) -> R {
+        self.rdr
+    }
+}
+
+/// An iterator over the [`StringRecord`]s of a borrowed [`Reader`].
+///
+/// It is returned by [`Reader::records`].
+pub struct StringRecordsIter<'r, R: Read> {
+    r: &'r mut Reader<R>,
+}
+
+impl<'r, R: Read> StringRecordsIter<'r, R> {
+    /// Returns a reference to the underlying CSV reader.
+    pub fn reader(&self) -> &Reader<R> {
+        self.r
+    }
+
+    /// Returns a mutable reference to the underlying CSV reader.
+    pub fn reader_mut(&mut self) -> &mut Reader<R> {
+        self.r
+    }
+}
+
+impl<'r, R: Read> Iterator for StringRecordsIter<'r, R> {
+    type Item = Result<StringRecord>;
+    fn next(&mut self) -> Option<Result<StringRecord>> {
+        let mut rec = StringRecord::new();
+        match self.r.read_record(&mut rec) {
+            Ok(true) => Some(Ok(rec)),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+/// An iterator over the [`StringRecord`]s of an owned [`Reader`].
+///
+/// It is returned by [`Reader::into_records`].
+pub struct StringRecordsIntoIter<R: Read> {
+    r: Reader<R>,
+}
+
+impl<R: Read> StringRecordsIntoIter<R> {
+    /// Returns a reference to the underlying CSV reader.
+    pub fn reader(&self) -> &Reader<R> {
+        &self.r
+    }
+
+    /// Returns a mutable reference to the underlying CSV reader.
+    pub fn reader_mut(&mut self) -> &mut Reader<R> {
+        &mut self.r
+    }
+
+    /// Drops the iterator and returns the underlying CSV reader.
+    pub fn into_reader(self) -> Reader<R> {
+        self.r
+    }
+}
+
+impl<R: Read> Iterator for StringRecordsIntoIter<R> {
+    type Item = Result<StringRecord>;
+    fn next(&mut self) -> Option<Result<StringRecord>> {
+        let mut rec = StringRecord::new();
+        match self.r.read_record(&mut rec) {
+            Ok(true) => Some(Ok(rec)),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+/// An iterator over the [`ByteRecord`]s of a borrowed [`Reader`].
+///
+/// It is returned by [`Reader::byte_records`].
+pub struct ByteRecordsIter<'r, R: Read> {
+    r: &'r mut Reader<R>,
+}
+
+impl<'r, R: Read> ByteRecordsIter<'r, R> {
+    /// Returns a reference to the underlying CSV reader.
+    pub fn reader(&self) -> &Reader<R> {
+        self.r
+    }
+
+    /// Returns a mutable reference to the underlying CSV reader.
+    pub fn reader_mut(&mut self) -> &mut Reader<R> {
+        self.r
+    }
+}
+
+impl<'r, R: Read> Iterator for ByteRecordsIter<'r, R> {
+    type Item = Result<ByteRecord>;
+    fn next(&mut self) -> Option<Result<ByteRecord>> {
+        let mut rec = ByteRecord::new();
+        match self.r.read_byte_record(&mut rec) {
+            Ok(true) => Some(Ok(rec)),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+/// An iterator over the [`ByteRecord`]s of an owned [`Reader`].
+///
+/// It is returned by [`Reader::into_byte_records`].
+pub struct ByteRecordsIntoIter<R: Read> {
+    r: Reader<R>,
+}
+
+impl<R: Read> ByteRecordsIntoIter<R> {
+    /// Returns a reference to the underlying CSV reader.
+    pub fn reader(&self) -> &Reader<R> {
+        &self.r
+    }
+
+    /// Returns a mutable reference to the underlying CSV reader.
+    pub fn reader_mut(&mut self) -> &mut Reader<R> {
+        &mut self.r
+    }
+
+    /// Drops the iterator and returns the underlying CSV reader.
+    pub fn into_reader(self) -> Reader<R> {
+        self.r
+    }
+}
+
+impl<R: Read> Iterator for ByteRecordsIntoIter<R> {
+    type Item = Result<ByteRecord>;
+    fn next(&mut self) -> Option<Result<ByteRecord>> {
+        let mut rec = ByteRecord::new();
+        match self.r.read_byte_record(&mut rec) {
+            Ok(true) => Some(Ok(rec)),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+/// An iterator over a borrowed [`Reader`]'s records deserialized into values
+/// of type `D`.
+///
+/// It is returned by [`Reader::deserialize`].
+pub struct DeserializeRecordsIter<'r, R: Read, D> {
+    r: &'r mut Reader<R>,
+    // Every record is read into this one.
+    rec: StringRecord,
+    t: PhantomData<D>,
+}
+
+impl<'r, R: Read, D> DeserializeRecordsIter<'r, R, D> {
+    /// Returns a reference to the underlying CSV reader.
+    pub fn reader(&self) -> &Reader<R> {
+        self.r
+    }
+
+    /// Returns a mutable reference to the underlying CSV reader.
+    pub fn reader_mut(&mut self) -> &mut Reader<R> {
+        self.r
+    }
+}
+
+impl<'r, R: Read, D: DeserializeOwned> Iterator for DeserializeRecordsIter<'r, R, D> {
+    type Item = Result<D>;
+    fn next(&mut self) -> Option<Result<D>> {
+        match self.r.read_record(&mut self.rec) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => return Some(Err(e)),
+        }
+        let headers = self.r.string_headers.as_ref();
+        Some(self.rec.deserialize(headers))
+    }
+}
+
+/// An iterator over an owned [`Reader`]'s records deserialized into values of
+/// type `D`.
+///
+/// It is returned by [`Reader::into_deserialize`].
+pub struct DeserializeRecordsIntoIter<R: Read, D> {
+    r: Reader<R>,
+    // Every record is read into this one.
+    rec: StringRecord,
+    t: PhantomData<D>,
+}
+
+impl<R: Read, D> DeserializeRecordsIntoIter<R, D> {
+    /// Returns a reference to the underlying CSV reader.
+    pub fn reader(&self) -> &Reader<R> {
+        &self.r
+    }
+
+    /// Returns a mutable reference to the underlying CSV reader.
+    pub fn reader_mut(&mut self) -> &mut Reader<R> {
+        &mut self.r
+    }
+
+    /// Drops the iterator and returns the underlying CSV reader.
+    pub fn into_reader(self) -> Reader<R> {
+        self.r
+    }
+}
+
+impl<R: Read, D: DeserializeOwned> Iterator for DeserializeRecordsIntoIter<R, D> {
+    type Item = Result<D>;
+    fn next(&mut self) -> Option<Result<D>> {
+        match self.r.read_record(&mut self.rec) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => return Some(Err(e)),
+        }
+        let headers = self.r.string_headers.as_ref();
+        Some(self.rec.deserialize(headers))
+    }
+}

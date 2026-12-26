@@ -1,0 +1,74 @@
+use csv::{Reader, ReaderBuilder, Trim, Writer, WriterBuilder};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+struct City {
+    name: String,
+    country: String,
+    population: Option<u64>,
+}
+
+fn main() {
+    // 1. Streaming serde serialization into a CSV Writer.
+    let cities = vec![
+        City {
+            name: "Boston".to_string(),
+            country: "United States".to_string(),
+            population: Some(4_628_910),
+        },
+        City {
+            name: "Oslo".to_string(),
+            country: "Norway".to_string(),
+            population: Some(709_037),
+        },
+        City {
+            name: "Atlantis".to_string(),
+            country: "Unknown, Mythic".to_string(),
+            population: None,
+        },
+    ];
+
+    let mut wtr = Writer::from_writer(Vec::new());
+    for city in cities.iter() {
+        wtr.serialize(city).unwrap();
+    }
+    let csv_bytes = wtr.into_inner().unwrap();
+    let csv_text = String::from_utf8(csv_bytes.clone()).unwrap();
+    println!("Serialized CSV:\n{}", csv_text);
+
+    // 2. Deserializing back into typed structs with Reader::deserialize.
+    let mut rdr = Reader::from_reader(csv_bytes.as_slice());
+    let mut decoded = Vec::new();
+    for result in rdr.deserialize::<City>() {
+        decoded.push(result.unwrap());
+    }
+    assert_eq!(decoded, cities);
+    println!("Round-tripped {} cities successfully.", decoded.len());
+
+    // 3. Builder options: custom delimiter, comments, and whitespace trimming.
+    let custom_input = "# Semicolon-delimited sensor log\n id ; label ; reading \n 1 ; temp ; 21.5 \n 2 ; hum ; 48.0 \n";
+    let mut custom_rdr = ReaderBuilder::new()
+        .delimiter(b';')
+        .comment(Some(b'#'))
+        .trim(Trim::All)
+        .from_reader(custom_input.as_bytes());
+
+    let headers: Vec<String> = custom_rdr
+        .headers()
+        .unwrap()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    println!("Custom headers: {:?}", headers);
+
+    let mut tsv_wtr = WriterBuilder::new()
+        .delimiter(b'\t')
+        .from_writer(Vec::new());
+    tsv_wtr.write_record(headers.iter()).unwrap();
+    for result in custom_rdr.records() {
+        let rec = result.unwrap();
+        tsv_wtr.write_record(rec.iter()).unwrap();
+    }
+    let tsv = String::from_utf8(tsv_wtr.into_inner().unwrap()).unwrap();
+    println!("Re-encoded as TSV:\n{}", tsv);
+}

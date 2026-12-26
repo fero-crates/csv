@@ -1,0 +1,336 @@
+use std::{
+    convert::From,
+    fmt::{self, Display, Formatter},
+    io,
+    option::Option::{self, None, Some},
+    string::{String, ToString},
+};
+
+use serde::{de, ser};
+
+use crate::record::Position;
+
+/// The error of [`StringRecord::from_byte_record`](crate::StringRecord::from_byte_record):
+/// a field is not valid UTF-8.
+///
+/// It displays as `invalid utf-8 in field N`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FromUtf8Error {
+    pub(crate) field: usize,
+}
+
+impl FromUtf8Error {
+    /// Returns the index of the first field that is not valid UTF-8.
+    pub fn field(&self) -> usize {
+        self.field
+    }
+}
+
+impl Display for FromUtf8Error {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_fmt(format_args!("invalid utf-8 in field {}", self.field))
+    }
+}
+
+impl std::error::Error for FromUtf8Error {}
+
+/// The kind of a CSV [`Error`].
+#[derive(Debug)]
+pub enum ErrorKind {
+    /// An I/O error of the underlying reader or writer.
+    Io(io::Error),
+    /// A field that is not valid UTF-8, read as a [`StringRecord`](crate::StringRecord).
+    Utf8 {
+        /// The position of the record containing invalid UTF-8, if known.
+        pos: Option<Position>,
+        /// The zero-based index of the first invalid UTF-8 field.
+        field: usize,
+    },
+    /// A record with a number of fields other than that of the first record,
+    /// when the reader or writer is not
+    /// [`flexible`](crate::ReaderBuilder::flexible).
+    UnequalLengths {
+        /// The position of the record with an unexpected length, if known.
+        pos: Option<Position>,
+        /// The expected number of fields based on previous records.
+        expected_len: u64,
+        /// The actual number of fields found in this record.
+        len: u64,
+    },
+    /// A record that does not fit the type it is deserialized into.
+    Deserialize {
+        /// The position of the record that failed to deserialize, if known.
+        pos: Option<Position>,
+        /// The underlying deserialization error.
+        err: DeserializeError,
+    },
+    /// A value that cannot be written as a record.
+    Serialize(String),
+}
+
+/// An error reading or writing CSV.
+///
+/// [`kind`](Error::kind) tells what went wrong. An error about a record
+/// read carries the record's [`Position`], which its message shows, as the
+/// crate's:
+///
+/// ```text
+/// CSV error: record 2 (line: 3, byte: 8): found record with 3 fields, but the previous record has 2 fields
+/// ```
+///
+/// # Examples
+///
+/// ```
+/// use csv::{ErrorKind, Reader};
+///
+/// let mut rdr = Reader::from_reader("a,b\n1,2\n3,4,5\n".as_bytes());
+/// let mut records = rdr.records();
+/// assert!(records.next().unwrap().is_ok());
+/// let err = records.next().unwrap().unwrap_err();
+/// match err.kind() {
+///     ErrorKind::UnequalLengths {
+///         expected_len, len, ..
+///     } => {
+///         assert_eq!(*expected_len, 2);
+///         assert_eq!(*len, 3);
+///     }
+///     _ => panic!("unexpected error"),
+/// }
+/// assert_eq!(err.position().unwrap().line(), 3);
+/// ```
+#[derive(Debug)]
+pub struct Error {
+    pub(crate) kind: ErrorKind,
+}
+
+/// A `Result` whose error is a CSV [`Error`].
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// Returns the kind of the error.
+    pub fn kind(&self) -> &ErrorKind {
+        &self.kind
+    }
+
+    /// Returns the kind of the error, consuming it.
+    pub fn into_kind(self) -> ErrorKind {
+        self.kind
+    }
+
+    /// Returns `true` if this is an I/O error ([`ErrorKind::Io`]).
+    pub fn is_io_error(&self) -> bool {
+        if let ErrorKind::Io(_) = &self.kind {
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the position of the record the error is about, if it has one.
+    ///
+    /// Errors about a record read ([`ErrorKind::Utf8`],
+    /// [`ErrorKind::UnequalLengths`], [`ErrorKind::Deserialize`]) have one;
+    /// errors writing do not.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Reader;
+    ///
+    /// let data = "name,age\nann,thirty\n";
+    /// let mut rdr = Reader::from_reader(data.as_bytes());
+    /// let err = rdr
+    ///     .deserialize::<(String, u32)>()
+    ///     .next()
+    ///     .unwrap()
+    ///     .unwrap_err();
+    /// let pos = err.position().unwrap();
+    /// assert_eq!(pos.line(), 2);
+    /// assert_eq!(pos.record(), 1);
+    /// ```
+    pub fn position(&self) -> Option<&Position> {
+        match &self.kind {
+            ErrorKind::Utf8 { pos, .. }
+            | ErrorKind::UnequalLengths { pos, .. }
+            | ErrorKind::Deserialize { pos, .. } => pos.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Error {
+        Error {
+            kind: ErrorKind::Io(e),
+        }
+    }
+}
+
+impl From<Error> for io::Error {
+    /// Returns the underlying `io::Error` directly for [`ErrorKind::Io`], or
+    /// wraps other CSV errors in `io::ErrorKind::Other`.
+    fn from(e: Error) -> io::Error {
+        match e.kind {
+            ErrorKind::Io(io_err) => io_err,
+            other => io::Error::new(io::ErrorKind::Other, Error { kind: other }),
+        }
+    }
+}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match &self.kind {
+            ErrorKind::Io(e) => Display::fmt(e, f),
+            ErrorKind::Utf8 { pos: None, field } => f.write_fmt(format_args!(
+                "CSV parse error: field {}: invalid utf-8 sequence",
+                *field
+            )),
+            ErrorKind::Utf8 {
+                pos: Some(p),
+                field,
+            } => f.write_fmt(format_args!(
+                "CSV parse error: record {} (line {}, field: {}, byte: {}): invalid utf-8 sequence",
+                p.record, p.line, *field, p.byte
+            )),
+            ErrorKind::UnequalLengths {
+                pos: None,
+                expected_len,
+                len,
+            } => f.write_fmt(format_args!(
+                "CSV error: found record with {} fields, but the previous record has {} fields",
+                *len, *expected_len
+            )),
+            ErrorKind::UnequalLengths {
+                pos: Some(p),
+                expected_len,
+                len,
+            } => f.write_fmt(format_args!(
+                "CSV error: record {} (line: {}, byte: {}): found record with {} fields, but the previous record has {} fields",
+                p.record, p.line, p.byte, *len, *expected_len
+            )),
+            ErrorKind::Deserialize { pos: None, err } => {
+                f.write_fmt(format_args!("CSV deserialize error: {}", err))
+            }
+            ErrorKind::Deserialize { pos: Some(p), err } => f.write_fmt(format_args!(
+                "CSV deserialize error: record {} (line: {}, byte: {}): {}",
+                p.record, p.line, p.byte, err
+            )),
+            ErrorKind::Serialize(m) => f.write_fmt(format_args!("CSV serialize error: {}", m)),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    /// The I/O error, or why a record does not fit its type.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            ErrorKind::Io(e) => Some(e),
+            ErrorKind::Deserialize { err, .. } => Some(err),
+            _ => None,
+        }
+    }
+}
+
+/// Why a record does not fit the type it is deserialized into.
+///
+/// It is held by [`ErrorKind::Deserialize`] and displays as
+/// `field N: message` when the error is about a field.
+///
+/// # Examples
+///
+/// ```
+/// use csv::{ErrorKind, Reader};
+///
+/// let mut rdr = Reader::from_reader("name,age\nann,thirty\n".as_bytes());
+/// let err = rdr
+///     .deserialize::<(String, u32)>()
+///     .next()
+///     .unwrap()
+///     .unwrap_err();
+/// match err.kind() {
+///     ErrorKind::Deserialize { err, .. } => {
+///         assert_eq!(err.field(), Some(1));
+///         assert_eq!(err.to_string(), "field 1: invalid digit found in string");
+///     }
+///     _ => panic!("unexpected error"),
+/// }
+/// ```
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DeserializeError {
+    pub(crate) field: Option<u64>,
+    pub(crate) msg: String,
+}
+
+impl DeserializeError {
+    /// Returns the index of the field the error is about, if any.
+    pub fn field(&self) -> Option<u64> {
+        self.field
+    }
+}
+
+impl Display for DeserializeError {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self.field {
+            Some(i) => f.write_fmt(format_args!("field {}: {}", i, self.msg)),
+            None => f.write_str(self.msg.as_str()),
+        }
+    }
+}
+
+impl std::error::Error for DeserializeError {}
+
+pub(crate) fn derr(field: Option<usize>, msg: String) -> DeserializeError {
+    DeserializeError {
+        field: field.map(|f| f as u64),
+        msg,
+    }
+}
+
+impl de::Error for DeserializeError {
+    fn custom<T: Display>(msg: T) -> DeserializeError {
+        derr(None, msg.to_string())
+    }
+}
+
+impl de::Error for Error {
+    fn custom<T: Display>(msg: T) -> Error {
+        Error {
+            kind: ErrorKind::Deserialize {
+                pos: None,
+                err: derr(None, msg.to_string()),
+            },
+        }
+    }
+}
+
+impl ser::Error for Error {
+    fn custom<T: Display>(msg: T) -> Error {
+        Error {
+            kind: ErrorKind::Serialize(msg.to_string()),
+        }
+    }
+}
+
+// An error of field i (unless it says its field already).
+pub(crate) fn at_field(e: DeserializeError, i: usize) -> DeserializeError {
+    if e.field.is_some() {
+        e
+    } else {
+        derr(Some(i), e.msg)
+    }
+}
+
+pub(crate) fn map_field0<T>(
+    r: std::result::Result<T, DeserializeError>,
+) -> std::result::Result<T, DeserializeError> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(e) => Err(at_field(e, 0)),
+    }
+}
+
+pub(crate) fn not_field(what: &str) -> Error {
+    Error {
+        kind: ErrorKind::Serialize(format!("cannot serialize {} as a field", what)),
+    }
+}

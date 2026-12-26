@@ -1,0 +1,499 @@
+use std::{
+    marker::Sized,
+    option::Option,
+    string::{String, ToString},
+    vec::Vec,
+};
+
+use serde::ser::{
+    Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
+    SerializeTupleStruct, SerializeTupleVariant, Serializer,
+};
+
+use crate::error::{Error, Result, not_field};
+
+// A record being serialized: its fields' texts (and a struct's field names).
+pub(crate) struct RecordWriter {
+    pub(crate) names: Vec<String>,
+    pub(crate) fields: Vec<String>,
+    pub(crate) is_struct: bool,
+}
+
+impl<'a> Serializer for &'a mut RecordWriter {
+    type Ok = ();
+    type Error = Error;
+    type SerializeSeq = RecordFields<'a>;
+    type SerializeTuple = RecordFields<'a>;
+    type SerializeTupleStruct = RecordFields<'a>;
+    type SerializeTupleVariant = RecordFields<'a>;
+    type SerializeMap = RecordFields<'a>;
+    type SerializeStruct = RecordFields<'a>;
+    type SerializeStructVariant = RecordFields<'a>;
+
+    fn serialize_bool(self, v: bool) -> Result<()> {
+        self.one(FieldWriter.serialize_bool(v)?)
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<()> {
+        self.one(FieldWriter.serialize_i64(v)?)
+    }
+
+    fn serialize_i128(self, v: i128) -> Result<()> {
+        self.one(FieldWriter.serialize_i128(v)?)
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<()> {
+        self.one(FieldWriter.serialize_u64(v)?)
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<()> {
+        self.one(FieldWriter.serialize_u128(v)?)
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<()> {
+        self.one(FieldWriter.serialize_f32(v)?)
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<()> {
+        self.one(FieldWriter.serialize_f64(v)?)
+    }
+
+    fn serialize_str(self, v: &str) -> Result<()> {
+        self.one(v.to_string())
+    }
+
+    fn serialize_bytes(self, _v: &[u8]) -> Result<()> {
+        Err(not_field("bytes"))
+    }
+
+    fn serialize_none(self) -> Result<()> {
+        self.one(String::new())
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<()> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<()> {
+        self.one(String::new())
+    }
+
+    fn serialize_unit_struct(self, _name: &str) -> Result<()> {
+        self.one(String::new())
+    }
+
+    fn serialize_unit_variant(self, _name: &str, _variant_index: u32, variant: &str) -> Result<()> {
+        self.one(variant.to_string())
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &str, value: &T) -> Result<()> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        _variant: &str,
+        _value: &T,
+    ) -> Result<()> {
+        Err(not_field("a newtype variant"))
+    }
+
+    fn serialize_seq(self, _len: Option<usize>) -> Result<RecordFields<'a>> {
+        Ok(RecordFields { rec: self })
+    }
+
+    fn serialize_tuple(self, _len: usize) -> Result<RecordFields<'a>> {
+        Ok(RecordFields { rec: self })
+    }
+
+    fn serialize_tuple_struct(self, _name: &str, _len: usize) -> Result<RecordFields<'a>> {
+        Ok(RecordFields { rec: self })
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        _variant: &str,
+        _len: usize,
+    ) -> Result<RecordFields<'a>> {
+        Err(not_field("a tuple variant"))
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<RecordFields<'a>> {
+        Err(not_field("a map"))
+    }
+
+    fn serialize_struct(self, _name: &str, _len: usize) -> Result<RecordFields<'a>> {
+        self.is_struct = true;
+        Ok(RecordFields { rec: self })
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        _variant: &str,
+        _len: usize,
+    ) -> Result<RecordFields<'a>> {
+        Err(not_field("a struct variant"))
+    }
+}
+
+impl RecordWriter {
+    fn one(&mut self, s: String) -> Result<()> {
+        self.fields.push(s);
+        Ok(())
+    }
+}
+
+// The fields of a record (a struct's, tuple's or sequence's).
+pub(crate) struct RecordFields<'a> {
+    rec: &'a mut RecordWriter,
+}
+
+impl<'a> RecordFields<'a> {
+    fn add<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        let s = value.serialize(FieldWriter)?;
+        self.rec.fields.push(s);
+        Ok(())
+    }
+}
+
+impl<'a> SerializeSeq for RecordFields<'a> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.add(value)
+    }
+
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> SerializeTuple for RecordFields<'a> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.add(value)
+    }
+
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> SerializeTupleStruct for RecordFields<'a> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.add(value)
+    }
+
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> SerializeTupleVariant for RecordFields<'a> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.add(value)
+    }
+
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> SerializeMap for RecordFields<'a> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, _key: &T) -> Result<()> {
+        Err(not_field("a map"))
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
+        Err(not_field("a map"))
+    }
+
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> SerializeStruct for RecordFields<'a> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        self.rec.names.push(key.to_string());
+        self.add(value)
+    }
+
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> SerializeStructVariant for RecordFields<'a> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &str, _value: &T) -> Result<()> {
+        Err(not_field("a struct variant"))
+    }
+
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+// A field's text (a scalar, an Option of one, or a unit variant's name).
+struct FieldWriter;
+
+impl Serializer for FieldWriter {
+    type Ok = String;
+    type Error = Error;
+    type SerializeSeq = NoCompound;
+    type SerializeTuple = NoCompound;
+    type SerializeTupleStruct = NoCompound;
+    type SerializeTupleVariant = NoCompound;
+    type SerializeMap = NoCompound;
+    type SerializeStruct = NoCompound;
+    type SerializeStructVariant = NoCompound;
+
+    fn serialize_bool(self, v: bool) -> Result<String> {
+        Ok(if v {
+            "true".to_string()
+        } else {
+            "false".to_string()
+        })
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<String> {
+        Ok(v.to_string())
+    }
+
+    fn serialize_i128(self, v: i128) -> Result<String> {
+        Ok(v.to_string())
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<String> {
+        Ok(v.to_string())
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<String> {
+        Ok(v.to_string())
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<String> {
+        Ok(format!("{:?}", v))
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<String> {
+        Ok(format!("{:?}", v))
+    }
+
+    fn serialize_char(self, v: char) -> Result<String> {
+        Ok(v.to_string())
+    }
+
+    fn serialize_str(self, v: &str) -> Result<String> {
+        Ok(v.to_string())
+    }
+
+    fn serialize_bytes(self, _v: &[u8]) -> Result<String> {
+        Err(not_field("bytes"))
+    }
+
+    fn serialize_none(self) -> Result<String> {
+        Ok(String::new())
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<String> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<String> {
+        Ok(String::new())
+    }
+
+    fn serialize_unit_struct(self, _name: &str) -> Result<String> {
+        Ok(String::new())
+    }
+
+    fn serialize_unit_variant(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        variant: &str,
+    ) -> Result<String> {
+        Ok(variant.to_string())
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        value: &T,
+    ) -> Result<String> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        name: &str,
+        _variant_index: u32,
+        variant: &str,
+        _value: &T,
+    ) -> Result<String> {
+        Err(not_field(format!("variant {}::{}", name, variant).as_str()))
+    }
+
+    fn serialize_seq(self, _len: Option<usize>) -> Result<NoCompound> {
+        Err(not_field("a sequence"))
+    }
+
+    fn serialize_tuple(self, _len: usize) -> Result<NoCompound> {
+        Err(not_field("a tuple"))
+    }
+
+    fn serialize_tuple_struct(self, name: &str, _len: usize) -> Result<NoCompound> {
+        Err(not_field(name))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        name: &str,
+        _variant_index: u32,
+        variant: &str,
+        _len: usize,
+    ) -> Result<NoCompound> {
+        Err(not_field(format!("variant {}::{}", name, variant).as_str()))
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<NoCompound> {
+        Err(not_field("a map"))
+    }
+
+    fn serialize_struct(self, name: &str, _len: usize) -> Result<NoCompound> {
+        Err(not_field(name))
+    }
+
+    fn serialize_struct_variant(
+        self,
+        name: &str,
+        _variant_index: u32,
+        variant: &str,
+        _len: usize,
+    ) -> Result<NoCompound> {
+        Err(not_field(format!("variant {}::{}", name, variant).as_str()))
+    }
+}
+
+// (A field holds no compound value: FieldWriter refuses them first.)
+struct NoCompound;
+
+impl SerializeSeq for NoCompound {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
+        Ok(())
+    }
+
+    fn end(self) -> Result<String> {
+        Ok(String::new())
+    }
+}
+
+impl SerializeTuple for NoCompound {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
+        Ok(())
+    }
+
+    fn end(self) -> Result<String> {
+        Ok(String::new())
+    }
+}
+
+impl SerializeTupleStruct for NoCompound {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
+        Ok(())
+    }
+
+    fn end(self) -> Result<String> {
+        Ok(String::new())
+    }
+}
+
+impl SerializeTupleVariant for NoCompound {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
+        Ok(())
+    }
+
+    fn end(self) -> Result<String> {
+        Ok(String::new())
+    }
+}
+
+impl SerializeMap for NoCompound {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, _key: &T) -> Result<()> {
+        Ok(())
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
+        Ok(())
+    }
+
+    fn end(self) -> Result<String> {
+        Ok(String::new())
+    }
+}
+
+impl SerializeStruct for NoCompound {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &str, _value: &T) -> Result<()> {
+        Ok(())
+    }
+
+    fn end(self) -> Result<String> {
+        Ok(String::new())
+    }
+}
+
+impl SerializeStructVariant for NoCompound {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &str, _value: &T) -> Result<()> {
+        Ok(())
+    }
+
+    fn end(self) -> Result<String> {
+        Ok(String::new())
+    }
+}

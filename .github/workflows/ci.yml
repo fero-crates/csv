@@ -37,10 +37,19 @@ jobs:
         run: fero fmt --check
 
       - name: Check
-        run: fero check --all-targets -D warnings
+        run: |
+          fero check --all-targets -D warnings
+          fero bench --no-run --check -D warnings
 
       - name: Test
         run: fero test --check -D warnings
 
       - name: Docs
         run: fero doc --no-deps -D warnings
+
+      - name: Cross-platform check
+        if: runner.os == 'Linux'
+        run: |
+          fero check -D warnings --target linux-x64
+          fero check -D warnings --target windows-x64
+          fero check -D warnings --target js-wasm32

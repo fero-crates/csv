@@ -1,0 +1,695 @@
+use std::{
+    option::Option::{self, None, Some},
+    string::{String, ToString},
+};
+
+use serde::de::{
+    DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor,
+};
+
+use crate::{
+    error::{DeserializeError, at_field, derr, map_field0},
+    record::ByteRecord,
+};
+
+// A record as a value: a struct or map by header names (by position
+// without headers), a tuple or sequence by position, else its first field.
+pub(crate) struct RecordReader<'de> {
+    pub(crate) rec: &'de ByteRecord,
+    pub(crate) headers: Option<&'de ByteRecord>,
+}
+
+impl<'de> RecordReader<'de> {
+    fn first_field(&self) -> std::result::Result<FieldReader<'de>, DeserializeError> {
+        match self.rec.get(0) {
+            Some(b) => Ok(FieldReader { b, i: 0 }),
+            None => Err(derr(None, "no fields".to_string())),
+        }
+    }
+}
+
+impl<'de> Deserializer<'de> for RecordReader<'de> {
+    type Error = DeserializeError;
+
+    fn deserialize_any<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_any(v))
+    }
+
+    fn deserialize_bool<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_bool(v))
+    }
+
+    fn deserialize_i8<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_i8(v))
+    }
+
+    fn deserialize_i16<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_i16(v))
+    }
+
+    fn deserialize_i32<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_i32(v))
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_i64(v))
+    }
+
+    fn deserialize_i128<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_i128(v))
+    }
+
+    fn deserialize_u8<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_u8(v))
+    }
+
+    fn deserialize_u16<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_u16(v))
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_u32(v))
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_u64(v))
+    }
+
+    fn deserialize_u128<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_u128(v))
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_f32(v))
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_f64(v))
+    }
+
+    fn deserialize_char<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_char(v))
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_str(v))
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_string(v))
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_bytes(v))
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_byte_buf(v))
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        if self.rec.is_empty() {
+            return v.visit_none();
+        }
+        v.visit_some(self)
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_unit(v))
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        name: &str,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_unit_struct(name, v))
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &str,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        v.visit_newtype_struct(self)
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        v.visit_seq(Fields {
+            rec: self.rec,
+            i: 0,
+        })
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        v.visit_seq(Fields {
+            rec: self.rec,
+            i: 0,
+        })
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &str,
+        _len: usize,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        v.visit_seq(Fields {
+            rec: self.rec,
+            i: 0,
+        })
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        match self.headers {
+            Some(h) => v.visit_map(Named {
+                rec: self.rec,
+                headers: h,
+                i: 0,
+            }),
+            None => Err(derr(None, "a map needs a header row".to_string())),
+        }
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &str,
+        _fields: &[&str],
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        match self.headers {
+            Some(h) => v.visit_map(Named {
+                rec: self.rec,
+                headers: h,
+                i: 0,
+            }),
+            None => v.visit_seq(Fields {
+                rec: self.rec,
+                i: 0,
+            }),
+        }
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &str,
+        variants: &[&str],
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_enum(name, variants, v))
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_identifier(v))
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_ignored_any(v))
+    }
+}
+
+// A record's fields in order.
+struct Fields<'de> {
+    rec: &'de ByteRecord,
+    i: usize,
+}
+
+impl<'de> SeqAccess<'de> for Fields<'de> {
+    type Error = DeserializeError;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> std::result::Result<Option<T::Value>, DeserializeError> {
+        if self.i >= self.rec.len() {
+            return Ok(None);
+        }
+        let i = self.i;
+        self.i += 1;
+        match seed.deserialize(FieldReader {
+            b: self.rec.get(i).unwrap(),
+            i,
+        }) {
+            Ok(x) => Ok(Some(x)),
+            Err(e) => Err(at_field(e, i)),
+        }
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.rec.len() - self.i)
+    }
+}
+
+// A record's fields by header name.
+struct Named<'de> {
+    rec: &'de ByteRecord,
+    headers: &'de ByteRecord,
+    i: usize,
+}
+
+impl<'de> MapAccess<'de> for Named<'de> {
+    type Error = DeserializeError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> std::result::Result<Option<K::Value>, DeserializeError> {
+        if self.i >= self.headers.len() || self.i >= self.rec.len() {
+            return Ok(None);
+        }
+        Ok(Some(seed.deserialize(FieldReader {
+            b: self.headers.get(self.i).unwrap(),
+            i: self.i,
+        })?))
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let i = self.i;
+        self.i += 1;
+        match seed.deserialize(FieldReader {
+            b: self.rec.get(i).unwrap(),
+            i,
+        }) {
+            Ok(x) => Ok(x),
+            Err(e) => Err(at_field(e, i)),
+        }
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        let n = if self.headers.len() < self.rec.len() {
+            self.headers.len()
+        } else {
+            self.rec.len()
+        };
+        Some(n - self.i)
+    }
+}
+
+// A field's bytes as the value its type asks for.
+struct FieldReader<'de> {
+    b: &'de [u8],
+    i: usize,
+}
+
+impl<'de> FieldReader<'de> {
+    fn fail<T>(&self, msg: String) -> std::result::Result<T, DeserializeError> {
+        Err(derr(Some(self.i), msg))
+    }
+
+    fn as_str(&self) -> std::result::Result<&'de str, DeserializeError> {
+        match std::str::from_utf8(self.b) {
+            Ok(s) => Ok(s),
+            Err(e) => self.fail(e.to_string()),
+        }
+    }
+}
+
+impl<'de> Deserializer<'de> for FieldReader<'de> {
+    type Error = DeserializeError;
+
+    fn deserialize_any<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        match std::str::from_utf8(self.b) {
+            Ok(s) => v.visit_borrowed_str(s),
+            Err(_) => v.visit_borrowed_bytes(self.b),
+        }
+    }
+
+    fn deserialize_bool<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        match self.as_str()? {
+            "true" => v.visit_bool(true),
+            "false" => v.visit_bool(false),
+            _ => self.fail("provided string was not `true` or `false`".to_string()),
+        }
+    }
+
+    fn deserialize_i8<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        self.deserialize_i64(v)
+    }
+
+    fn deserialize_i16<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        self.deserialize_i64(v)
+    }
+
+    fn deserialize_i32<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        self.deserialize_i64(v)
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        match self.as_str()?.parse::<i64>() {
+            Ok(x) => v.visit_i64(x),
+            Err(e) => self.fail(e.to_string()),
+        }
+    }
+
+    fn deserialize_i128<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        match self.as_str()?.parse::<i128>() {
+            Ok(x) => v.visit_i128(x),
+            Err(e) => self.fail(e.to_string()),
+        }
+    }
+
+    fn deserialize_u8<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        self.deserialize_u64(v)
+    }
+
+    fn deserialize_u16<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        self.deserialize_u64(v)
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        self.deserialize_u64(v)
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        match self.as_str()?.parse::<u64>() {
+            Ok(x) => v.visit_u64(x),
+            Err(e) => self.fail(e.to_string()),
+        }
+    }
+
+    fn deserialize_u128<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        match self.as_str()?.parse::<u128>() {
+            Ok(x) => v.visit_u128(x),
+            Err(e) => self.fail(e.to_string()),
+        }
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        self.deserialize_f64(v)
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        match self.as_str()?.parse::<f64>() {
+            Ok(x) => v.visit_f64(x),
+            Err(e) => self.fail(e.to_string()),
+        }
+    }
+
+    fn deserialize_char<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        let s = self.as_str()?;
+        let mut cs = s.chars();
+        match (cs.next(), cs.next()) {
+            (Some(c), None) => v.visit_char(c),
+            _ => self.fail(
+                format!(
+                "expected single character but got {} characters in '{}'",
+                s.chars().count(),
+                s
+            ),
+            ),
+        }
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        v.visit_borrowed_str(self.as_str()?)
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        v.visit_borrowed_str(self.as_str()?)
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        v.visit_borrowed_bytes(self.b)
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        v.visit_borrowed_bytes(self.b)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        if self.b.is_empty() {
+            return v.visit_none();
+        }
+        v.visit_some(self)
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        if self.b.is_empty() {
+            return v.visit_unit();
+        }
+        let s = String::from_utf8_lossy(self.b);
+        self.fail(format!("expected an empty field but got '{}'", s))
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &str,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        v.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &str,
+        _variants: &[&str],
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        v.visit_enum(UnitVariant {
+            b: self.b,
+            i: self.i,
+        })
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        v.visit_borrowed_str(self.as_str()?)
+    }
+}
+
+// A unit variant named by a field.
+struct UnitVariant<'de> {
+    b: &'de [u8],
+    i: usize,
+}
+
+impl<'de> EnumAccess<'de> for UnitVariant<'de> {
+    type Error = DeserializeError;
+    type Variant = UnitOnly;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> std::result::Result<(V::Value, UnitOnly), DeserializeError> {
+        let v = seed.deserialize(FieldReader {
+            b: self.b,
+            i: self.i,
+        })?;
+        Ok((v, UnitOnly { i: self.i }))
+    }
+}
+
+struct UnitOnly {
+    i: usize,
+}
+
+impl<'de> VariantAccess<'de> for UnitOnly {
+    type Error = DeserializeError;
+
+    fn unit_variant(self) -> std::result::Result<(), DeserializeError> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        _seed: T,
+    ) -> std::result::Result<T::Value, DeserializeError> {
+        Err(derr(
+            Some(self.i),
+            "a field holds a unit variant only".to_string(),
+        ))
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        _v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        Err(derr(
+            Some(self.i),
+            "a field holds a unit variant only".to_string(),
+        ))
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        _fields: &[&str],
+        _v: V,
+    ) -> std::result::Result<V::Value, DeserializeError> {
+        Err(derr(
+            Some(self.i),
+            "a field holds a unit variant only".to_string(),
+        ))
+    }
+}

@@ -1,0 +1,855 @@
+use std::{
+    convert::From,
+    default::Default,
+    fmt::{self, Debug, Formatter},
+    iter::{DoubleEndedIterator, ExactSizeIterator, IntoIterator, Iterator},
+    ops::Index,
+    option::Option::{self, None, Some},
+    string::String,
+    vec::Vec,
+};
+
+use serde::de::Deserialize;
+
+use crate::{
+    de::RecordReader,
+    error::{Error, ErrorKind, FromUtf8Error, Result},
+};
+
+/// The position of a record in the CSV data.
+///
+/// It holds the byte offset of the record's first byte (from 0), the line
+/// that byte is on (from 1) and the index of the record (from 0, the header
+/// row included). Records returned by a [`Reader`](crate::Reader) carry their
+/// position (see [`StringRecord::position`]), and so do the errors about a
+/// record (see [`Error::position`]).
+///
+/// The position always marks the true start of the record, even after a
+/// `\r\n` or a quoted line break.
+///
+/// # Examples
+///
+/// ```
+/// use csv::Reader;
+///
+/// let mut rdr = Reader::from_reader("a,b\n1,2\n\"x\ny\",3\n".as_bytes());
+/// let mut lines = Vec::new();
+/// for result in rdr.records() {
+///     let record = result.unwrap();
+///     let pos = record.position().unwrap();
+///     lines.push((pos.byte(), pos.line(), pos.record()));
+/// }
+/// assert_eq!(lines, vec![(4, 2, 1), (8, 3, 2)]);
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Position {
+    pub(crate) byte: u64,
+    pub(crate) line: u64,
+    pub(crate) record: u64,
+}
+
+impl Position {
+    /// Returns a position at the start of the data: byte 0, line 1, record 0.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Position;
+    ///
+    /// let pos = Position::new();
+    /// assert_eq!(pos.byte(), 0);
+    /// assert_eq!(pos.line(), 1);
+    /// assert_eq!(pos.record(), 0);
+    /// ```
+    pub fn new() -> Position {
+        Position {
+            byte: 0,
+            line: 1,
+            record: 0,
+        }
+    }
+
+    /// Returns the byte offset of the record's first byte, from 0.
+    pub fn byte(&self) -> u64 {
+        self.byte
+    }
+
+    /// Returns the line of the record's first byte, from 1.
+    pub fn line(&self) -> u64 {
+        self.line
+    }
+
+    /// Returns the index of the record, from 0 (the header row is record 0).
+    pub fn record(&self) -> u64 {
+        self.record
+    }
+
+    /// Sets the byte offset, returning the position for chaining.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Position;
+    ///
+    /// let mut pos = Position::new();
+    /// pos.set_byte(10).set_line(3).set_record(2);
+    /// assert_eq!(pos.byte(), 10);
+    /// assert_eq!(pos.line(), 3);
+    /// assert_eq!(pos.record(), 2);
+    /// ```
+    pub fn set_byte(&mut self, b: u64) -> &mut Position {
+        self.byte = b;
+        self
+    }
+
+    /// Sets the line number, returning the position for chaining.
+    pub fn set_line(&mut self, l: u64) -> &mut Position {
+        self.line = l;
+        self
+    }
+
+    /// Sets the record index, returning the position for chaining.
+    pub fn set_record(&mut self, r: u64) -> &mut Position {
+        self.record = r;
+        self
+    }
+}
+
+/// A single CSV record of fields that may hold any bytes.
+///
+/// Use it, with [`Reader::byte_records`](crate::Reader::byte_records) or
+/// [`Reader::read_byte_record`](crate::Reader::read_byte_record), for data
+/// that is not necessarily UTF-8; a [`StringRecord`] is the same with UTF-8
+/// fields. A record read from a [`Reader`](crate::Reader) also carries its
+/// [`Position`].
+///
+/// The fields are stored contiguously in a single buffer along with their
+/// ending offsets: reading a record into one that was used before (see
+/// [`Reader::read_byte_record`](crate::Reader::read_byte_record)) reuses its
+/// memory.
+///
+/// # Examples
+///
+/// ```
+/// use csv::ReaderBuilder;
+///
+/// let data = b"latin1,\xe9t\xe9\n";
+/// let mut rdr = ReaderBuilder::new()
+///     .has_headers(false)
+///     .from_reader(&data[..]);
+/// let record = rdr.byte_records().next().unwrap().unwrap();
+/// assert_eq!(record.len(), 2);
+/// assert_eq!(record.get(1), Some(&b"\xe9t\xe9"[..]));
+/// ```
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct ByteRecord {
+    // The fields' bytes, one after another.
+    pub(crate) buf: Vec<u8>,
+    // Where each field ends in buf.
+    pub(crate) ends: Vec<usize>,
+    pub(crate) pos: Option<Position>,
+}
+
+impl ByteRecord {
+    /// Creates an empty record.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ByteRecord;
+    ///
+    /// let record = ByteRecord::new();
+    /// assert_eq!(record.len(), 0);
+    /// ```
+    pub fn new() -> ByteRecord {
+        ByteRecord::default()
+    }
+
+    /// Creates an empty record with room for `buffer` bytes of fields and
+    /// `fields` fields.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ByteRecord;
+    ///
+    /// let mut record = ByteRecord::with_capacity(64, 4);
+    /// record.push_field(b"a");
+    /// assert_eq!(record.len(), 1);
+    /// ```
+    pub fn with_capacity(buffer: usize, fields: usize) -> ByteRecord {
+        ByteRecord {
+            buf: Vec::with_capacity(buffer),
+            ends: Vec::with_capacity(fields),
+            pos: None,
+        }
+    }
+
+    /// Returns the number of fields in the record.
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Returns `true` if the record has no fields.
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    // Where field i starts in buf.
+    pub(crate) fn start(&self, i: usize) -> usize {
+        if i == 0 { 0 } else { self.ends[i - 1] }
+    }
+
+    /// Returns field `i` (from 0), or `None` if there is no such field.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ByteRecord;
+    ///
+    /// let mut record = ByteRecord::new();
+    /// record.push_field(b"a");
+    /// record.push_field(b"b");
+    /// assert_eq!(record.get(1), Some(&b"b"[..]));
+    /// assert_eq!(record.get(2), None);
+    /// ```
+    pub fn get(&self, i: usize) -> Option<&[u8]> {
+        if i < self.ends.len() {
+            Some(&self.buf[self.start(i)..self.ends[i]])
+        } else {
+            None
+        }
+    }
+
+    /// Adds a field at the end of the record.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ByteRecord;
+    ///
+    /// let mut record = ByteRecord::new();
+    /// record.push_field(b"foo");
+    /// record.push_field(b"");
+    /// assert_eq!(record.len(), 2);
+    /// assert_eq!(record.get(1), Some(&b""[..]));
+    /// ```
+    pub fn push_field(&mut self, f: &[u8]) {
+        self.buf.extend_from_slice(f);
+        self.ends.push(self.buf.len());
+    }
+
+    /// Removes all the fields (the position is kept, and so is the memory
+    /// that held them).
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.ends.clear();
+    }
+
+    /// Keeps the first `n` fields and removes the rest (nothing if the record
+    /// has `n` fields or fewer).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ByteRecord;
+    ///
+    /// let mut record = ByteRecord::new();
+    /// record.push_field(b"a");
+    /// record.push_field(b"b");
+    /// record.truncate(1);
+    /// assert_eq!(record.len(), 1);
+    /// assert_eq!(record.as_slice(), b"a");
+    /// ```
+    pub fn truncate(&mut self, n: usize) {
+        if n < self.ends.len() {
+            let new_len = self.start(n);
+            self.buf.truncate(new_len);
+            self.ends.truncate(n);
+        }
+    }
+
+    /// Removes the leading and trailing ASCII whitespace of every field.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ByteRecord;
+    ///
+    /// let mut record = ByteRecord::new();
+    /// record.push_field(b" a ");
+    /// record.push_field(b"\tb");
+    /// record.trim();
+    /// assert_eq!(record.get(0), Some(&b"a"[..]));
+    /// assert_eq!(record.get(1), Some(&b"b"[..]));
+    /// ```
+    pub fn trim(&mut self) {
+        self.trim_fields(false);
+    }
+
+    // Trims every field in place: as str::trim if the fields are UTF-8
+    // (utf8, for StringRecord::trim), else as <[u8]>::trim_ascii.
+    fn trim_fields(&mut self, utf8: bool) {
+        // Fields are moved down as they are trimmed: w is where the next one
+        // goes, s where it starts (ends[i - 1] is its new end already).
+        let mut w = 0;
+        let mut s = 0;
+        for i in 0..self.ends.len() {
+            let e = self.ends[i];
+            let (from, n) = if utf8 {
+                let f = unsafe { std::str::from_utf8_unchecked(&self.buf[s..e]) };
+                (s + f.len() - f.trim_start().len(), f.trim().len())
+            } else {
+                let f = &self.buf[s..e];
+                (
+                    s + f.len() - f.trim_ascii_start().len(),
+                    f.trim_ascii().len(),
+                )
+            };
+            // w <= from: moving the bytes down never overwrites one not yet
+            // moved.
+            if w != from {
+                for k in 0..n {
+                    let b = self.buf[from + k];
+                    self.buf[w + k] = b;
+                }
+            }
+            w += n;
+            self.ends[i] = w;
+            s = e;
+        }
+        self.buf.truncate(w);
+    }
+
+    /// Returns the record's position in the data it was read from, if it has
+    /// one.
+    pub fn position(&self) -> Option<&Position> {
+        self.pos.as_ref()
+    }
+
+    /// Sets the record's position, or removes it with `None`.
+    pub fn set_position(&mut self, p: Option<Position>) {
+        self.pos = p;
+    }
+
+    /// Returns an iterator over the fields.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ByteRecord;
+    ///
+    /// let mut record = ByteRecord::new();
+    /// record.push_field(b"a");
+    /// record.push_field(b"bc");
+    /// let lens: Vec<usize> = record.iter().map(|f| f.len()).collect();
+    /// assert_eq!(lens, vec![1, 2]);
+    /// assert_eq!(record.iter().next_back(), Some(&b"bc"[..]));
+    /// ```
+    pub fn iter(&self) -> ByteRecordIter<'_> {
+        ByteRecordIter {
+            rec: self,
+            front: 0,
+            back: self.ends.len(),
+        }
+    }
+
+    /// Returns all the fields' bytes concatenated, without separators.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::ByteRecord;
+    ///
+    /// let mut record = ByteRecord::new();
+    /// record.push_field(b"ab");
+    /// record.push_field(b"c");
+    /// assert_eq!(record.as_slice(), b"abc");
+    /// ```
+    pub fn as_slice(&self) -> &[u8] {
+        self.buf.as_slice()
+    }
+
+    /// Deserializes this record into a value of type `T`.
+    ///
+    /// When `headers` is `Some`, a struct's or map's fields are matched by
+    /// header name; otherwise fields are matched by position. Types containing
+    /// `&'de str` or `&'de [u8]` borrow directly from `self` (and `headers`,
+    /// for map keys) without copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Deserialize`] if the record does not fit `T`.
+    pub fn deserialize<'de, T: Deserialize<'de>>(
+        &'de self,
+        headers: Option<&'de ByteRecord>,
+    ) -> Result<T> {
+        match T::deserialize(RecordReader { rec: self, headers }) {
+            Ok(v) => Ok(v),
+            Err(err) => Err(Error {
+                kind: ErrorKind::Deserialize { pos: self.pos, err },
+            }),
+        }
+    }
+}
+
+impl Index<usize> for ByteRecord {
+    type Output = [u8];
+
+    fn index(&self, i: usize) -> &[u8] {
+        let end = self.ends[i];
+        let start = self.start(i);
+        &self.buf[start..end]
+    }
+}
+
+impl Debug for ByteRecord {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let mut v: Vec<String> = Vec::new();
+        for x in self.iter() {
+            v.push(String::from_utf8_lossy(x).into_owned());
+        }
+        f.write_fmt(format_args!("ByteRecord({:?})", v))
+    }
+}
+
+impl<'a> From<Vec<&'a [u8]>> for ByteRecord {
+    fn from(v: Vec<&'a [u8]>) -> ByteRecord {
+        let mut r = ByteRecord::new();
+        for s in v.iter() {
+            r.push_field(*s);
+        }
+        r
+    }
+}
+
+impl From<Vec<Vec<u8>>> for ByteRecord {
+    fn from(v: Vec<Vec<u8>>) -> ByteRecord {
+        let mut r = ByteRecord::new();
+        for s in v.iter() {
+            r.push_field(s.as_slice());
+        }
+        r
+    }
+}
+
+impl<'a> IntoIterator for &'a ByteRecord {
+    type Item = &'a [u8];
+    type IntoIter = ByteRecordIter<'a>;
+
+    fn into_iter(self) -> ByteRecordIter<'a> {
+        self.iter()
+    }
+}
+
+/// An iterator over the fields of a [`ByteRecord`].
+///
+/// It is returned by [`ByteRecord::iter`].
+pub struct ByteRecordIter<'a> {
+    rec: &'a ByteRecord,
+    // The fields not yet returned: front..back.
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for ByteRecordIter<'a> {
+    type Item = &'a [u8];
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.front < self.back {
+            let i = self.front;
+            self.front += 1;
+            Some(&self.rec.buf[self.rec.start(i)..self.rec.ends[i]])
+        } else {
+            None
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.back - self.front, Some(self.back - self.front))
+    }
+}
+
+impl<'a> DoubleEndedIterator for ByteRecordIter<'a> {
+    fn next_back(&mut self) -> Option<&'a [u8]> {
+        if self.front < self.back {
+            self.back -= 1;
+            let i = self.back;
+            Some(&self.rec.buf[self.rec.start(i)..self.rec.ends[i]])
+        } else {
+            None
+        }
+    }
+}
+
+impl<'a> ExactSizeIterator for ByteRecordIter<'a> {}
+
+/// A single CSV record of UTF-8 fields.
+///
+/// This is what [`Reader::records`](crate::Reader::records) and
+/// [`Reader::read_record`](crate::Reader::read_record) give; a [`ByteRecord`]
+/// is the same with fields of any bytes (and is what a `StringRecord` holds).
+/// Fields are read with [`get`](StringRecord::get), indexing (`&record[i]`),
+/// or [`iter`](StringRecord::iter). A record can be built from a `Vec<&str>`
+/// or `Vec<String>` with `From`. A record read from a [`Reader`](crate::Reader)
+/// also carries its [`Position`].
+///
+/// # Examples
+///
+/// ```
+/// use csv::StringRecord;
+///
+/// let record = StringRecord::from(vec!["a", "b", "c"]);
+/// assert_eq!(record.len(), 3);
+/// assert_eq!(record.get(0), Some("a"));
+/// assert_eq!(&record[1], "b");
+/// assert_eq!(record.get(3), None);
+///
+/// let fields: Vec<&str> = record.iter().collect();
+/// assert_eq!(fields, vec!["a", "b", "c"]);
+/// ```
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct StringRecord {
+    // Its fields are valid UTF-8, each one.
+    pub(crate) rec: ByteRecord,
+}
+
+impl StringRecord {
+    /// Creates an empty record.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::StringRecord;
+    ///
+    /// let mut record = StringRecord::new();
+    /// assert!(record.is_empty());
+    /// record.push_field("x");
+    /// assert_eq!(record.len(), 1);
+    /// ```
+    pub fn new() -> StringRecord {
+        StringRecord::default()
+    }
+
+    /// Creates an empty record with room for `buffer` bytes of fields and
+    /// `fields` fields.
+    pub fn with_capacity(buffer: usize, fields: usize) -> StringRecord {
+        StringRecord {
+            rec: ByteRecord::with_capacity(buffer, fields),
+        }
+    }
+
+    /// Returns the number of fields in the record.
+    pub fn len(&self) -> usize {
+        self.rec.len()
+    }
+
+    /// Returns `true` if the record has no fields.
+    pub fn is_empty(&self) -> bool {
+        self.rec.is_empty()
+    }
+
+    /// Returns field `i` (from 0), or `None` if there is no such field.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::StringRecord;
+    ///
+    /// let record = StringRecord::from(vec!["a", "b"]);
+    /// assert_eq!(record.get(1), Some("b"));
+    /// assert_eq!(record.get(2), None);
+    /// ```
+    pub fn get(&self, i: usize) -> Option<&str> {
+        self.rec
+            .get(i)
+            .map(|b| unsafe { std::str::from_utf8_unchecked(b) })
+    }
+
+    /// Adds a field at the end of the record.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::StringRecord;
+    ///
+    /// let mut record = StringRecord::new();
+    /// record.push_field("foo");
+    /// record.push_field("bar");
+    /// assert_eq!(record, StringRecord::from(vec!["foo", "bar"]));
+    /// ```
+    pub fn push_field(&mut self, f: &str) {
+        self.rec.push_field(f.as_bytes());
+    }
+
+    /// Removes all the fields (the position is kept, and so is the memory
+    /// that held them).
+    pub fn clear(&mut self) {
+        self.rec.clear();
+    }
+
+    /// Keeps the first `n` fields and removes the rest (nothing if the record
+    /// has `n` fields or fewer).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::StringRecord;
+    ///
+    /// let mut record = StringRecord::from(vec!["a", "b", "c"]);
+    /// record.truncate(1);
+    /// assert_eq!(record, StringRecord::from(vec!["a"]));
+    /// ```
+    pub fn truncate(&mut self, n: usize) {
+        self.rec.truncate(n);
+    }
+
+    /// Returns the record's position in the data it was read from, if it has
+    /// one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Reader;
+    ///
+    /// let mut rdr = Reader::from_reader("h\nx\ny\n".as_bytes());
+    /// let record = rdr.records().nth(1).unwrap().unwrap();
+    /// let pos = record.position().unwrap();
+    /// assert_eq!(pos.line(), 3);
+    /// assert_eq!(pos.byte(), 4);
+    /// assert_eq!(pos.record(), 2);
+    /// ```
+    pub fn position(&self) -> Option<&Position> {
+        self.rec.position()
+    }
+
+    /// Sets the record's position, or removes it with `None`.
+    pub fn set_position(&mut self, p: Option<Position>) {
+        self.rec.pos = p;
+    }
+
+    /// Returns an iterator over the fields.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::StringRecord;
+    ///
+    /// let record = StringRecord::from(vec!["1", "2", "3"]);
+    /// let sum: i32 = record.iter().map(|f| f.parse::<i32>().unwrap()).sum();
+    /// assert_eq!(sum, 6);
+    /// assert_eq!(record.iter().rev().next(), Some("3"));
+    /// ```
+    pub fn iter(&self) -> StringRecordIter<'_> {
+        StringRecordIter {
+            it: self.rec.iter(),
+        }
+    }
+
+    /// Returns all the fields concatenated, without separators.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::StringRecord;
+    ///
+    /// let record = StringRecord::from(vec!["foo", "bar"]);
+    /// assert_eq!(record.as_slice(), "foobar");
+    /// ```
+    pub fn as_slice(&self) -> &str {
+        unsafe { std::str::from_utf8_unchecked(self.rec.as_slice()) }
+    }
+
+    /// Removes the leading and trailing whitespace of every field.
+    ///
+    /// [`ReaderBuilder::trim`](crate::ReaderBuilder::trim) does this as records
+    /// are read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::StringRecord;
+    ///
+    /// let mut record = StringRecord::from(vec![" a ", "\tb", "c"]);
+    /// record.trim();
+    /// assert_eq!(record, StringRecord::from(vec!["a", "b", "c"]));
+    /// ```
+    pub fn trim(&mut self) {
+        self.rec.trim_fields(true);
+    }
+
+    /// Returns the record as a [`ByteRecord`] (its fields and position).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::StringRecord;
+    ///
+    /// let record = StringRecord::from(vec!["a", "é"]);
+    /// let bytes = record.as_byte_record();
+    /// assert_eq!(bytes.get(1), Some("é".as_bytes()));
+    /// ```
+    pub fn as_byte_record(&self) -> &ByteRecord {
+        &self.rec
+    }
+
+    /// Converts the record into a [`ByteRecord`] (no copy).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::StringRecord;
+    ///
+    /// let bytes = StringRecord::from(vec!["a"]).into_byte_record();
+    /// assert_eq!(bytes.get(0), Some(&b"a"[..]));
+    /// ```
+    pub fn into_byte_record(self) -> ByteRecord {
+        self.rec
+    }
+
+    /// Converts a [`ByteRecord`] into a `StringRecord`, keeping its position
+    /// (no copy).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FromUtf8Error`] naming the first field that is not valid
+    /// UTF-8.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::{ByteRecord, StringRecord};
+    ///
+    /// let mut bytes = ByteRecord::new();
+    /// bytes.push_field(b"ok");
+    /// let record = StringRecord::from_byte_record(bytes).unwrap();
+    /// assert_eq!(record.get(0), Some("ok"));
+    ///
+    /// let mut bad = ByteRecord::new();
+    /// bad.push_field(b"ok");
+    /// bad.push_field(b"\xff");
+    /// let err = StringRecord::from_byte_record(bad).unwrap_err();
+    /// assert_eq!(err.field(), 1);
+    /// ```
+    pub fn from_byte_record(b: ByteRecord) -> std::result::Result<StringRecord, FromUtf8Error> {
+        match utf8_field_error(&b) {
+            Some(i) => Err(FromUtf8Error { field: i }),
+            None => Ok(StringRecord { rec: b }),
+        }
+    }
+
+    /// Deserializes this record into a value of type `T`.
+    ///
+    /// When `headers` is `Some`, a struct's or map's fields are matched by
+    /// header name; otherwise fields are matched by position. Types containing
+    /// `&'de str` or `&'de [u8]` borrow directly from `self` (and `headers`,
+    /// for map keys) without copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Deserialize`] if the record does not fit `T`.
+    pub fn deserialize<'de, T: Deserialize<'de>>(
+        &'de self,
+        headers: Option<&'de StringRecord>,
+    ) -> Result<T> {
+        let hdrs = headers.map(|h| &h.rec);
+        self.rec.deserialize(hdrs)
+    }
+}
+
+// The first field of b that is not valid UTF-8.
+pub(crate) fn utf8_field_error(b: &ByteRecord) -> Option<usize> {
+    // As the crate: the whole buffer at once, then that no field ends inside
+    // a character (the byte after it is not a continuation byte).
+    if std::str::from_utf8(b.buf.as_slice()).is_ok() {
+        let mut ok = true;
+        for e in b.ends.iter() {
+            if *e < b.buf.len() && b.buf[*e] & 0xC0 == 0x80 {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return None;
+        }
+    }
+    for i in 0..b.ends.len() {
+        if std::str::from_utf8(&b.buf[b.start(i)..b.ends[i]]).is_err() {
+            return Some(i);
+        }
+    }
+    None
+}
+
+impl Index<usize> for StringRecord {
+    type Output = str;
+
+    fn index(&self, i: usize) -> &str {
+        unsafe { std::str::from_utf8_unchecked(&self.rec[i]) }
+    }
+}
+
+impl Debug for StringRecord {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let v: Vec<&str> = self.iter().collect();
+        f.write_fmt(format_args!("StringRecord({:?})", v))
+    }
+}
+
+impl<'a> From<Vec<&'a str>> for StringRecord {
+    fn from(v: Vec<&'a str>) -> StringRecord {
+        let mut r = StringRecord::new();
+        for s in v.iter() {
+            r.push_field(*s);
+        }
+        r
+    }
+}
+
+impl From<Vec<String>> for StringRecord {
+    fn from(v: Vec<String>) -> StringRecord {
+        let mut r = StringRecord::new();
+        for s in v.iter() {
+            r.push_field(s.as_str());
+        }
+        r
+    }
+}
+
+impl<'a> IntoIterator for &'a StringRecord {
+    type Item = &'a str;
+    type IntoIter = StringRecordIter<'a>;
+
+    fn into_iter(self) -> StringRecordIter<'a> {
+        self.iter()
+    }
+}
+
+/// An iterator over the fields of a [`StringRecord`].
+///
+/// It is returned by [`StringRecord::iter`].
+pub struct StringRecordIter<'a> {
+    it: ByteRecordIter<'a>,
+}
+
+impl<'a> Iterator for StringRecordIter<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        self.it
+            .next()
+            .map(|b| unsafe { std::str::from_utf8_unchecked(b) })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.it.size_hint()
+    }
+}
+
+impl<'a> DoubleEndedIterator for StringRecordIter<'a> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.it
+            .next_back()
+            .map(|b| unsafe { std::str::from_utf8_unchecked(b) })
+    }
+}
+
+impl<'a> ExactSizeIterator for StringRecordIter<'a> {}

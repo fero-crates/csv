@@ -1,0 +1,700 @@
+use std::{
+    convert::AsRef,
+    default::Default,
+    io::Write,
+    iter::{IntoIterator, Iterator},
+    marker::Sized,
+    ops::Drop,
+    option::Option::{self, None, Some},
+    vec::Vec,
+};
+
+use serde::ser::Serialize;
+
+use crate::{
+    error::{Error, ErrorKind, Result},
+    reader::{Terminator, is_term},
+    record::ByteRecord,
+    ser::RecordWriter,
+};
+
+/// When a [`Writer`] quotes a field (see [`WriterBuilder::quote_style`]).
+///
+/// # Examples
+///
+/// ```
+/// use csv::{QuoteStyle, WriterBuilder};
+///
+/// let mut wtr = WriterBuilder::new()
+///     .quote_style(QuoteStyle::NonNumeric)
+///     .from_writer(Vec::new());
+/// wtr.write_record(&["a", "1.5", "b c"]).unwrap();
+/// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+/// assert_eq!(out, "\"a\",1.5,\"b c\"\n");
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QuoteStyle {
+    /// Only fields that need it (the default): those that contain the
+    /// delimiter, the quote character, `\r` or `\n` (or the escape character
+    /// when `double_quote` is off), and an empty field that is a record's only
+    /// field (it would be a blank line otherwise).
+    Necessary,
+    /// Every field.
+    Always,
+    /// No field, even one that needs it (the output may then not be valid CSV).
+    Never,
+    /// Every field that is not an integer or a floating-point number (empty
+    /// fields included).
+    NonNumeric,
+}
+
+/// Builds a [`Writer`] with a configuration.
+///
+/// The defaults are those of [`Writer::from_writer`]: `,` as the
+/// delimiter, a header row written by [`Writer::serialize`], records of
+/// equal lengths, fields quoted with `"` only when necessary (a quote
+/// inside doubled) and `\n` after each record.
+///
+/// # Examples
+///
+/// ```
+/// use csv::{Terminator, WriterBuilder};
+///
+/// let mut wtr = WriterBuilder::new()
+///     .delimiter(b'\t')
+///     .terminator(Terminator::CRLF)
+///     .from_writer(Vec::new());
+/// wtr.write_record(&["a", "b"]).unwrap();
+/// wtr.write_record(&["1", "2"]).unwrap();
+/// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+/// assert_eq!(out, "a\tb\r\n1\t2\r\n");
+/// ```
+#[derive(Clone, Debug)]
+pub struct WriterBuilder {
+    delimiter: u8,
+    has_headers: bool,
+    flexible: bool,
+    quote_style: QuoteStyle,
+    quote: u8,
+    escape: u8,
+    double_quote: bool,
+    terminator: Terminator,
+}
+
+impl Default for WriterBuilder {
+    fn default() -> WriterBuilder {
+        WriterBuilder::new()
+    }
+}
+
+impl WriterBuilder {
+    /// Creates a builder with the default configuration.
+    pub fn new() -> WriterBuilder {
+        WriterBuilder {
+            delimiter: b',',
+            has_headers: true,
+            flexible: false,
+            quote_style: QuoteStyle::Necessary,
+            quote: b'"',
+            escape: b'\\',
+            double_quote: true,
+            terminator: Terminator::Any(b'\n'),
+        }
+    }
+
+    /// Sets the field delimiter (`b','` by default).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::WriterBuilder;
+    ///
+    /// let mut wtr = WriterBuilder::new().delimiter(b';').from_writer(Vec::new());
+    /// wtr.write_record(&["a", "b;c"]).unwrap();
+    /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+    /// assert_eq!(out, "a;\"b;c\"\n");
+    /// ```
+    pub fn delimiter(&mut self, d: u8) -> &mut WriterBuilder {
+        self.delimiter = d;
+        self
+    }
+
+    /// Sets whether [`Writer::serialize`] writes a header row of a struct's
+    /// field names before the first record (`true` by default).
+    ///
+    /// It has no effect on [`Writer::write_record`], nor on values that are not
+    /// structs.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::WriterBuilder;
+    /// use serde::Serialize;
+    ///
+    /// #[derive(Serialize)]
+    /// struct Point {
+    ///     x: i32,
+    ///     y: i32,
+    /// }
+    ///
+    /// let mut wtr = WriterBuilder::new()
+    ///     .has_headers(false)
+    ///     .from_writer(Vec::new());
+    /// wtr.serialize(&Point { x: 1, y: 2 }).unwrap();
+    /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+    /// assert_eq!(out, "1,2\n");
+    /// ```
+    pub fn has_headers(&mut self, yes: bool) -> &mut WriterBuilder {
+        self.has_headers = yes;
+        self
+    }
+
+    /// Sets whether records may have different numbers of fields (`false` by
+    /// default).
+    ///
+    /// When not flexible, writing a record whose length differs from the first
+    /// record's is an [`ErrorKind::UnequalLengths`] error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::WriterBuilder;
+    ///
+    /// let mut wtr = WriterBuilder::new().flexible(true).from_writer(Vec::new());
+    /// wtr.write_record(&["a", "b"]).unwrap();
+    /// wtr.write_record(&["c"]).unwrap();
+    /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+    /// assert_eq!(out, "a,b\nc\n");
+    /// ```
+    pub fn flexible(&mut self, yes: bool) -> &mut WriterBuilder {
+        self.flexible = yes;
+        self
+    }
+
+    /// Sets when fields are quoted ([`QuoteStyle::Necessary`] by default).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::{QuoteStyle, WriterBuilder};
+    ///
+    /// let mut wtr = WriterBuilder::new()
+    ///     .quote_style(QuoteStyle::Always)
+    ///     .from_writer(Vec::new());
+    /// wtr.write_record(&["a", "1"]).unwrap();
+    /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+    /// assert_eq!(out, "\"a\",\"1\"\n");
+    /// ```
+    pub fn quote_style(&mut self, s: QuoteStyle) -> &mut WriterBuilder {
+        self.quote_style = s;
+        self
+    }
+
+    /// Sets the quote character (`b'"'` by default).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::WriterBuilder;
+    ///
+    /// let mut wtr = WriterBuilder::new().quote(b'\'').from_writer(Vec::new());
+    /// wtr.write_record(&["it's", "a,b"]).unwrap();
+    /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+    /// assert_eq!(out, "'it''s','a,b'\n");
+    /// ```
+    pub fn quote(&mut self, q: u8) -> &mut WriterBuilder {
+        self.quote = q;
+        self
+    }
+
+    /// Sets the character written before a quote (or another escape character)
+    /// inside a quoted field when [`double_quote`](WriterBuilder::double_quote)
+    /// is off (`b'\\'` by default).
+    pub fn escape(&mut self, e: u8) -> &mut WriterBuilder {
+        self.escape = e;
+        self
+    }
+
+    /// Sets whether a quote inside a quoted field is written doubled (`true` by
+    /// default); when off, quotes and literal escape characters are prefixed
+    /// with the [`escape`](WriterBuilder::escape) character.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::WriterBuilder;
+    ///
+    /// let mut wtr = WriterBuilder::new()
+    ///     .double_quote(false)
+    ///     .from_writer(Vec::new());
+    /// wtr.write_record(&["say \"hi\""]).unwrap();
+    /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+    /// assert_eq!(out, "\"say \\\"hi\\\"\"\n");
+    /// ```
+    pub fn double_quote(&mut self, yes: bool) -> &mut WriterBuilder {
+        self.double_quote = yes;
+        self
+    }
+
+    /// Sets what is written after each record (`Terminator::Any(b'\n')` by
+    /// default; [`Terminator::CRLF`] writes `\r\n`).
+    pub fn terminator(&mut self, t: Terminator) -> &mut WriterBuilder {
+        self.terminator = t;
+        self
+    }
+
+    /// Builds a [`Writer`] with this configuration that writes to `w`.
+    ///
+    /// The writer is buffered: there is no need to wrap `w` in a
+    /// `std::io::BufWriter`. Buffered data is flushed when the
+    /// writer is dropped, though calling [`Writer::flush`] or
+    /// [`Writer::into_inner`] lets you handle I/O errors.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::WriterBuilder;
+    ///
+    /// let mut wtr = WriterBuilder::new().from_writer(Vec::new());
+    /// wtr.write_record(&["x"]).unwrap();
+    /// assert_eq!(wtr.into_inner().unwrap(), b"x\n".to_vec());
+    /// ```
+    pub fn from_writer<W: Write>(&self, w: W) -> Writer<W> {
+        Writer {
+            cfg: self.clone(),
+            wtr: Some(w),
+            buf: Vec::new(),
+            record_start: 0,
+            fields_in_record: 0,
+            first_field_empty: false,
+            first_len: None,
+            header_done: false,
+        }
+    }
+
+    /// Builds a [`Writer`] with this configuration that writes to the file at
+    /// `path`, creating it or truncating it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ErrorKind::Io`] error if the file cannot be created.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use csv::WriterBuilder;
+    ///
+    /// let mut wtr = WriterBuilder::new()
+    ///     .delimiter(b'\t')
+    ///     .from_path("out.tsv")
+    ///     .unwrap();
+    /// wtr.write_record(&["a", "b"]).unwrap();
+    /// wtr.flush().unwrap();
+    /// ```
+    pub fn from_path<P: AsRef<std::path::Path>>(&self, path: P) -> Result<Writer<std::fs::File>> {
+        let f = std::fs::File::create(path)?;
+        Ok(self.from_writer(f))
+    }
+}
+
+/// A CSV writer.
+///
+/// It writes records to a `std::io::Write`: lists of fields with
+/// [`write_record`](Writer::write_record), single fields with
+/// [`write_field`](Writer::write_field), or values of a type that implements
+/// `serde::Serialize` with
+/// [`serialize`](Writer::serialize). Fields are quoted when needed.
+/// [`WriterBuilder`] configures the format.
+///
+/// The output is buffered and flushed on drop (ignoring errors); call
+/// [`flush`](Writer::flush) or [`into_inner`](Writer::into_inner) when done to
+/// observe any I/O errors.
+///
+/// # Examples
+///
+/// ```
+/// use csv::Writer;
+///
+/// fn main() -> Result<(), csv::Error> {
+///     let mut wtr = Writer::from_writer(Vec::new());
+///     wtr.write_record(&["city", "note"])?;
+///     wtr.write_record(&["Boston", "big, old"])?;
+///     let out = String::from_utf8(wtr.into_inner()?).unwrap();
+///     assert_eq!(out, "city,note\nBoston,\"big, old\"\n");
+///     Ok(())
+/// }
+/// ```
+pub struct Writer<W: Write> {
+    cfg: WriterBuilder,
+    wtr: Option<W>,
+    buf: Vec<u8>,
+    record_start: usize,
+    fields_in_record: u64,
+    first_field_empty: bool,
+    first_len: Option<u64>,
+    header_done: bool,
+}
+
+impl<W: Write> Drop for Writer<W> {
+    fn drop(&mut self) {
+        if self.wtr.is_some() {
+            let _ = self.flush();
+        }
+    }
+}
+
+impl Writer<std::fs::File> {
+    /// Creates a writer with the default configuration that writes to the file
+    /// at `path`, creating it or truncating it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ErrorKind::Io`] error if the file cannot be created.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use csv::Writer;
+    ///
+    /// let mut wtr = Writer::from_path("out.csv").unwrap();
+    /// wtr.write_record(&["a", "b"]).unwrap();
+    /// wtr.flush().unwrap();
+    /// ```
+    pub fn from_path<P: AsRef<std::path::Path>>(path: P) -> Result<Writer<std::fs::File>> {
+        WriterBuilder::new().from_path(path)
+    }
+}
+
+fn numeric(f: &[u8]) -> bool {
+    std::str::from_utf8(f)
+        .is_ok_and(|s| !s.is_empty() && (s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok()))
+}
+
+impl<W: Write> Writer<W> {
+    /// Creates a writer with the default configuration that writes to `w`.
+    ///
+    /// Use [`WriterBuilder`] for another configuration.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Writer;
+    ///
+    /// let mut wtr = Writer::from_writer(Vec::new());
+    /// wtr.write_record(&["a", "b"]).unwrap();
+    /// assert_eq!(String::from_utf8(wtr.into_inner().unwrap()).unwrap(), "a,b\n");
+    /// ```
+    pub fn from_writer(w: W) -> Writer<W> {
+        WriterBuilder::new().from_writer(w)
+    }
+
+    /// Writes one field of the current record.
+    ///
+    /// End the record with [`write_record`](Writer::write_record) and an empty
+    /// iterator (the crate's `write_record(None::<&[u8]>)`), or with more
+    /// fields in it.
+    ///
+    /// # Errors
+    ///
+    /// The field itself cannot fail; the error is there for the crate's
+    /// signature.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Writer;
+    ///
+    /// let mut wtr = Writer::from_writer(Vec::new());
+    /// wtr.write_field("a").unwrap();
+    /// wtr.write_field("b").unwrap();
+    /// let end: Vec<&str> = Vec::new();
+    /// wtr.write_record(end).unwrap();
+    /// assert_eq!(String::from_utf8(wtr.into_inner().unwrap()).unwrap(), "a,b\n");
+    /// ```
+    pub fn write_field<T: AsRef<[u8]>>(&mut self, field: T) -> Result<()> {
+        self.field(field.as_ref(), false);
+        Ok(())
+    }
+
+    fn field(&mut self, f: &[u8], only: bool) {
+        let delimiter = self.cfg.delimiter;
+        let quote_style = self.cfg.quote_style;
+        let quote = self.cfg.quote;
+        let escape = self.cfg.escape;
+        let double_quote = self.cfg.double_quote;
+        let term = self.cfg.terminator;
+        if self.fields_in_record > 0 {
+            self.buf.push(delimiter);
+            self.first_field_empty = false;
+        } else {
+            self.first_field_empty = !only && f.is_empty() && quote_style == QuoteStyle::Necessary;
+        }
+        self.fields_in_record += 1;
+        let needs = match quote_style {
+            QuoteStyle::Always => true,
+            QuoteStyle::Never => false,
+            QuoteStyle::NonNumeric => !numeric(f),
+            QuoteStyle::Necessary => {
+                (only && f.is_empty())
+                    || f.iter().any(|b| {
+                        *b == delimiter
+                            || *b == quote
+                            || *b == b'\r'
+                            || *b == b'\n'
+                            || is_term(term, *b)
+                            || (!double_quote && *b == escape)
+                    })
+            }
+        };
+        if !needs {
+            self.buf.extend_from_slice(f);
+            return;
+        }
+        self.buf.push(quote);
+        for b in f.iter() {
+            if *b == quote {
+                if double_quote {
+                    self.buf.push(quote);
+                } else {
+                    self.buf.push(escape);
+                }
+            } else if !double_quote && *b == escape {
+                self.buf.push(escape);
+            }
+            self.buf.push(*b);
+        }
+        self.buf.push(quote);
+    }
+
+    // Ends the current record.
+    fn end(&mut self) -> Result<()> {
+        let n = self.fields_in_record;
+        match self.first_len {
+            None => self.first_len = Some(n),
+            Some(e) => {
+                if e != n && !self.cfg.flexible {
+                    self.buf.truncate(self.record_start);
+                    self.fields_in_record = 0;
+                    self.first_field_empty = false;
+                    return Err(Error {
+                        kind: ErrorKind::UnequalLengths {
+                            pos: None,
+                            expected_len: e,
+                            len: n,
+                        },
+                    });
+                }
+            }
+        }
+        if self.fields_in_record == 1 && self.first_field_empty {
+            self.buf.push(self.cfg.quote);
+            self.buf.push(self.cfg.quote);
+        }
+        self.first_field_empty = false;
+        match self.cfg.terminator {
+            Terminator::CRLF => self.buf.extend_from_slice(b"\r\n"),
+            Terminator::Any(t) => self.buf.push(t),
+        }
+        self.fields_in_record = 0;
+        self.record_start = self.buf.len();
+        if self.buf.len() >= 8192 {
+            self.flush_buf()?;
+        }
+        Ok(())
+    }
+
+    /// Writes a record: its fields, then the terminator.
+    ///
+    /// The fields are added to those written with
+    /// [`write_field`](Writer::write_field) since the last record, so an empty
+    /// iterator ends such a record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ErrorKind::UnequalLengths`] error if the record's length
+    /// differs from the first record's (unless flexible; the buffered bytes of
+    /// the rejected record are discarded), or an I/O error when the buffer is
+    /// written out.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Writer;
+    ///
+    /// let mut wtr = Writer::from_writer(Vec::new());
+    /// wtr.write_record(&["a", "b"]).unwrap();
+    /// wtr.write_record(vec![String::from("1"), String::from("2")])
+    ///     .unwrap();
+    /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+    /// assert_eq!(out, "a,b\n1,2\n");
+    /// ```
+    pub fn write_record<I, T>(&mut self, record: I) -> Result<()>
+    where
+        I: IntoIterator<Item = T>,
+        T: AsRef<[u8]>,
+    {
+        let fields: Vec<T> = record.into_iter().collect();
+        let only = fields.len() == 1 && self.fields_in_record == 0;
+        for f in fields.iter() {
+            self.field(f.as_ref(), only);
+        }
+        self.end()
+    }
+
+    /// Writes a [`ByteRecord`] as a record.
+    ///
+    /// # Errors
+    ///
+    /// As [`write_record`](Writer::write_record).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::{ByteRecord, Writer};
+    ///
+    /// let mut record = ByteRecord::new();
+    /// record.push_field(b"a");
+    /// record.push_field(b"b c");
+    /// let mut wtr = Writer::from_writer(Vec::new());
+    /// wtr.write_byte_record(&record).unwrap();
+    /// assert_eq!(wtr.into_inner().unwrap(), b"a,b c\n".to_vec());
+    /// ```
+    pub fn write_byte_record(&mut self, record: &ByteRecord) -> Result<()> {
+        let only = record.len() == 1 && self.fields_in_record == 0;
+        for f in record.iter() {
+            self.field(f, only);
+        }
+        self.end()
+    }
+
+    /// Writes a value as a record.
+    ///
+    /// A struct's fields are written in order, after a header row of its field
+    /// names the first time (if [`WriterBuilder::has_headers`] is on, the
+    /// default); a tuple's, array's or `Vec`'s elements are the fields; any
+    /// other value is a record of one field. `None` is an empty field; nested
+    /// structs, maps and enum variants with fields cannot be fields.
+    ///
+    /// Unlike the crate, records written before with
+    /// [`write_record`](Writer::write_record) do not stop the header row from
+    /// being written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ErrorKind::Serialize`] error if the value cannot be written
+    /// as a record, or the errors of [`write_record`](Writer::write_record).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Writer;
+    /// use serde::Serialize;
+    ///
+    /// #[derive(Serialize)]
+    /// struct Row {
+    ///     city: String,
+    ///     pop: Option<u64>,
+    /// }
+    ///
+    /// let mut wtr = Writer::from_writer(Vec::new());
+    /// wtr.serialize(&Row {
+    ///     city: "Oslo".to_string(),
+    ///     pop: Some(700000),
+    /// })
+    /// .unwrap();
+    /// wtr.serialize(&Row {
+    ///     city: "Atlantis".to_string(),
+    ///     pop: None,
+    /// })
+    /// .unwrap();
+    /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+    /// assert_eq!(out, "city,pop\nOslo,700000\nAtlantis,\n");
+    ///
+    /// let mut wtr = Writer::from_writer(Vec::new());
+    /// wtr.serialize(&("a", 1, true)).unwrap();
+    /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+    /// assert_eq!(out, "a,1,true\n");
+    /// ```
+    pub fn serialize<T: Serialize + ?Sized>(&mut self, x: &T) -> Result<()> {
+        let mut rec = RecordWriter {
+            names: Vec::new(),
+            fields: Vec::new(),
+            is_struct: false,
+        };
+        x.serialize(&mut rec)?;
+        if rec.is_struct && self.cfg.has_headers && !self.header_done {
+            self.header_done = true;
+            self.write_record(rec.names.iter())?;
+        }
+        self.header_done = true;
+        self.write_record(rec.fields.iter())
+    }
+
+    fn flush_buf(&mut self) -> Result<()> {
+        if !self.buf.is_empty() {
+            self.wtr.as_mut().unwrap().write_all(self.buf.as_slice())?;
+            self.buf.clear();
+            self.record_start = 0;
+        }
+        Ok(())
+    }
+
+    /// Writes the buffered records to the underlying writer and flushes it.
+    ///
+    /// Dropping the writer also flushes, but ignores any error; call this (or
+    /// [`into_inner`](Writer::into_inner)) when done to check for errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ErrorKind::Io`] error if writing or flushing fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Writer;
+    ///
+    /// let mut wtr = Writer::from_writer(Vec::new());
+    /// wtr.write_record(&["a"]).unwrap();
+    /// assert!(wtr.get_ref().is_empty());
+    /// wtr.flush().unwrap();
+    /// assert_eq!(wtr.get_ref().clone(), b"a\n".to_vec());
+    /// ```
+    pub fn flush(&mut self) -> Result<()> {
+        self.flush_buf()?;
+        self.wtr.as_mut().unwrap().flush()?;
+        Ok(())
+    }
+
+    /// Flushes the writer and returns the underlying writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ErrorKind::Io`] error if writing or flushing fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use csv::Writer;
+    ///
+    /// let mut wtr = Writer::from_writer(Vec::new());
+    /// wtr.write_record(&["a", "b"]).unwrap();
+    /// let bytes: Vec<u8> = wtr.into_inner().unwrap();
+    /// assert_eq!(bytes, b"a,b\n".to_vec());
+    /// ```
+    pub fn into_inner(mut self) -> Result<W> {
+        self.flush()?;
+        Ok(self.wtr.take().unwrap())
+    }
+
+    /// Returns a reference to the underlying writer (records still buffered are
+    /// not in it yet).
+    pub fn get_ref(&self) -> &W {
+        self.wtr.as_ref().unwrap()
+    }
+
+    /// Returns a mutable reference to the underlying writer (records still
+    /// buffered are not in it yet).
+    pub fn get_mut(&mut self) -> &mut W {
+        self.wtr.as_mut().unwrap()
+    }
+}
