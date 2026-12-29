@@ -324,6 +324,7 @@ impl ReaderBuilder {
             bpos: 0,
             blen: 0,
             eof: false,
+            started: false,
             byte: 0,
             line: 1,
             record: 0,
@@ -332,6 +333,7 @@ impl ReaderBuilder {
             string_headers: None,
             empty_headers: StringRecord::new(),
             headers_read: false,
+            bad_headers: false,
             first_len: None,
             done: false,
         }
@@ -371,7 +373,8 @@ impl ReaderBuilder {
 /// type that implements `serde::DeserializeOwned`
 /// ([`deserialize`](Reader::deserialize)). By default the first record is
 /// the header row; [`ReaderBuilder`] configures this and the format. Blank
-/// lines are skipped.
+/// lines and a UTF-8 byte order mark at the start are skipped. After an I/O
+/// error, which is returned once, there are no more records.
 ///
 /// # Examples
 ///
@@ -394,6 +397,8 @@ pub struct Reader<R: Read> {
     bpos: usize,
     blen: usize,
     eof: bool,
+    // Something was read (a byte order mark at the start is skipped).
+    started: bool,
     // The position of the next byte.
     byte: u64,
     line: u64,
@@ -403,6 +408,8 @@ pub struct Reader<R: Read> {
     string_headers: Option<StringRecord>,
     empty_headers: StringRecord,
     headers_read: bool,
+    // The headers are not UTF-8.
+    bad_headers: bool,
     first_len: Option<u64>,
     done: bool,
 }
@@ -463,25 +470,53 @@ impl<R: Read> Reader<R> {
         if self.eof {
             return Ok(false);
         }
+        self.bpos = 0;
+        self.blen = 0;
+        self.read_more()?;
+        if !self.started {
+            self.started = true;
+            self.skip_bom()?;
+        }
+        Ok(self.bpos < self.blen)
+    }
+
+    // Reads into the buffer after what it holds.
+    fn read_more(&mut self) -> Result<()> {
         loop {
-            match self.rdr.read(self.buf.as_mut_slice()) {
+            match self.rdr.read(&mut self.buf[self.blen..]) {
                 Ok(0) => {
                     self.eof = true;
-                    return Ok(false);
+                    return Ok(());
                 }
                 Ok(n) => {
-                    self.bpos = 0;
-                    self.blen = n;
-                    return Ok(true);
+                    self.blen += n;
+                    return Ok(());
                 }
                 Err(e) => {
-                    if e.kind() == io::ErrorKind::Interrupted {
-                        continue;
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(Error::from(e));
                     }
-                    return Err(Error::from(e));
                 }
             }
         }
+    }
+
+    // Skips the UTF-8 byte order mark that some programs write first.
+    fn skip_bom(&mut self) -> Result<()> {
+        const BOM: &[u8] = b"\xef\xbb\xbf";
+        while !self.eof && self.blen < BOM.len() && BOM.starts_with(&self.buf[..self.blen]) {
+            self.read_more()?;
+        }
+        if self.buf[..self.blen].starts_with(BOM) {
+            self.bpos = BOM.len();
+            self.byte = BOM.len() as u64;
+            if self.bpos == self.blen && !self.eof {
+                self.bpos = 0;
+                self.blen = 0;
+                self.read_more()?;
+            }
+        }
+        Ok(())
     }
 
     fn next_byte(&mut self) -> Result<Option<u8>> {
@@ -626,9 +661,18 @@ impl<R: Read> Reader<R> {
         if self.done {
             return Ok(false);
         }
-        if !self.raw_record(rec)? {
-            self.done = true;
-            return Ok(false);
+        match self.raw_record(rec) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.done = true;
+                return Ok(false);
+            }
+            Err(e) => {
+                // (Reading failed: what follows is not known to be the
+                // start of a record.)
+                self.done = true;
+                return Err(e);
+            }
         }
         let n = rec.len() as u64;
         match self.first_len {
@@ -696,6 +740,18 @@ impl<R: Read> Reader<R> {
             self.byte_headers = Some(r);
         }
         Ok(())
+    }
+
+    // The headers to read a value by. Those that are not UTF-8 are used as
+    // they are: the names that are can be found.
+    fn value_headers(&mut self) -> Option<&ByteRecord> {
+        if self.string_headers.is_none() && !self.bad_headers {
+            self.bad_headers = self.ensure_string_headers().is_err();
+        }
+        match &self.string_headers {
+            Some(h) => Some(h.as_byte_record()),
+            None => self.byte_headers.as_ref(),
+        }
     }
 
     fn ensure_string_headers(&mut self) -> Result<()> {
@@ -842,7 +898,7 @@ impl<R: Read> Reader<R> {
     /// assert_eq!(sum, 3);
     /// ```
     pub fn read_record(&mut self, rec: &mut StringRecord) -> Result<bool> {
-        self.ensure_string_headers()?;
+        self.ensure_byte_headers()?;
         self.read_string_record(rec)
     }
 
@@ -945,7 +1001,9 @@ impl<R: Read> Reader<R> {
     /// without a header row); tuples, arrays and `Vec`s take the fields in
     /// order; a type that is not a sequence takes the first field. An empty
     /// field is `None` for an `Option`. Numbers and booleans are parsed from
-    /// the field's text.
+    /// the field's text. Where the type does not say what it wants, as an
+    /// `untagged` enum, a field is a boolean, an integer or a float if its text
+    /// is one (so `007` is 7), else a string.
     ///
     /// For zero-copy deserialization into types borrowing `&'de str` or
     /// `&'de [u8]`, read records with [`read_record`](Reader::read_record) or
@@ -1227,8 +1285,8 @@ impl<'r, R: Read, D: DeserializeOwned> Iterator for DeserializeRecordsIter<'r, R
             Ok(false) => return None,
             Err(e) => return Some(Err(e)),
         }
-        let headers = self.r.string_headers.as_ref();
-        Some(self.rec.deserialize(headers))
+        let headers = self.r.value_headers();
+        Some(self.rec.as_byte_record().deserialize(headers))
     }
 }
 
@@ -1268,7 +1326,7 @@ impl<R: Read, D: DeserializeOwned> Iterator for DeserializeRecordsIntoIter<R, D>
             Ok(false) => return None,
             Err(e) => return Some(Err(e)),
         }
-        let headers = self.r.string_headers.as_ref();
-        Some(self.rec.deserialize(headers))
+        let headers = self.r.value_headers();
+        Some(self.rec.as_byte_record().deserialize(headers))
     }
 }

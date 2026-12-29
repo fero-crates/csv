@@ -6,8 +6,8 @@
 // program but for the positions of records after a CRLF or a quoted line break
 // (fero gives the record's first byte and its line).
 use csv::{
-    ByteRecord, Position, QuoteStyle, Reader, ReaderBuilder, StringRecord, Terminator, Trim,
-    Writer, WriterBuilder,
+    ByteRecord, ErrorKind, Position, QuoteStyle, Reader, ReaderBuilder, StringRecord, Terminator,
+    Trim, Writer, WriterBuilder,
 };
 use serde::{Deserialize, Serialize};
 
@@ -437,4 +437,152 @@ fn record_reused_and_utf8() {
     rec.truncate(2);
     rec.push_field("z");
     assert_eq!(format!("{:?}", rec), "StringRecord([\"x\", \"é\", \"z\"])");
+}
+
+// Reads a few bytes at a time; at the end an error, if there is one.
+struct Slow {
+    data: Vec<u8>,
+    at: usize,
+    step: usize,
+    fail: bool,
+}
+
+impl std::io::Read for Slow {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.step.min(buf.len()).min(self.data.len() - self.at);
+        if n == 0 && self.fail {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            ));
+        }
+        buf[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+fn slow(data: &[u8], step: usize, fail: bool) -> Slow {
+    Slow {
+        data: data.to_vec(),
+        at: 0,
+        step,
+        fail,
+    }
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+struct Id {
+    id: u32,
+    name: String,
+}
+
+#[test]
+fn headers_that_are_not_utf8() {
+    let data = b"id,name,stra\xdfe\n1,a,x\n2,b,y\n";
+    let mut rdr = Reader::from_reader(&data[..]);
+    let got: Vec<String> = rdr.records().map(|r| r.unwrap()[1].to_string()).collect();
+    assert_eq!(got, ["a", "b"]);
+    assert!(rdr.headers().is_err());
+    assert_eq!(rdr.byte_headers().unwrap().len(), 3);
+
+    // The other names are still found.
+    let mut rdr = Reader::from_reader(&data[..]);
+    let got: Vec<Id> = rdr.deserialize().map(|r| r.unwrap()).collect();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[1].name, "b");
+}
+
+#[test]
+fn byte_order_mark() {
+    let data = b"\xef\xbb\xbf\"id\",name\n1,a\n";
+    for step in 1..6 {
+        let mut rdr = Reader::from_reader(slow(data, step, false));
+        assert_eq!(rdr.headers().unwrap().get(0), Some("id"));
+        let got: Vec<Id> = rdr.deserialize().map(|r| r.unwrap()).collect();
+        assert_eq!(got.len(), 1);
+    }
+    // Only at the start, and only the whole mark.
+    let mut rdr = ReaderBuilder::new()
+        .has_headers(false)
+        .from_reader(&b"\xef\xbb,1\n\xef\xbb\xbf,2\n"[..]);
+    let got: Vec<ByteRecord> = rdr.byte_records().map(|r| r.unwrap()).collect();
+    assert_eq!(&got[0][0], b"\xef\xbb");
+    assert_eq!(&got[1][0], b"\xef\xbb\xbf");
+    assert_eq!(Reader::from_reader(&b"\xef\xbb\xbf"[..]).records().count(), 0);
+}
+
+#[test]
+fn an_io_error_ends_the_records() {
+    let mut rdr = Reader::from_reader(slow(b"a,b\n1,2\n3,4\n5,", 3, true));
+    let got: Vec<csv::Result<StringRecord>> = rdr.records().take(10).collect();
+    assert_eq!(got.len(), 3);
+    assert!(got[1].is_ok());
+    assert!(matches!(got[2].as_ref().unwrap_err().kind(), ErrorKind::Io(_)));
+    assert!(rdr.is_done());
+
+    let mut rdr = Reader::from_reader(slow(b"", 3, true));
+    assert_eq!(rdr.records().take(10).count(), 1);
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(untagged)]
+enum Cell {
+    Flag(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+#[test]
+fn types_of_untyped_fields() {
+    let data = "true,7,-7,2.5,1e3,x7,,nan,18446744073709551616\n";
+    let mut rdr = ReaderBuilder::new()
+        .has_headers(false)
+        .from_reader(data.as_bytes());
+    let row: Vec<Cell> = rdr.deserialize().next().unwrap().unwrap();
+    assert_eq!(
+        row[..8],
+        [
+            Cell::Flag(true),
+            Cell::Int(7),
+            Cell::Int(-7),
+            Cell::Float(2.5),
+            Cell::Float(1000.0),
+            Cell::Text("x7".to_string()),
+            Cell::Text(String::new()),
+            Cell::Text("nan".to_string()),
+        ]
+    );
+    // Header names stay text.
+    let mut rdr = Reader::from_reader("1,true\na,b\n".as_bytes());
+    let row: std::collections::HashMap<String, Cell> = rdr.deserialize().next().unwrap().unwrap();
+    assert_eq!(row["1"], Cell::Text("a".to_string()));
+}
+
+#[test]
+fn a_record_is_never_a_blank_line() {
+    for style in [
+        QuoteStyle::Never,
+        QuoteStyle::Necessary,
+        QuoteStyle::Always,
+        QuoteStyle::NonNumeric,
+    ] {
+        let mut wtr = csv::WriterBuilder::new()
+            .quote_style(style)
+            .flexible(true)
+            .from_writer(Vec::new());
+        wtr.write_record(&[""]).unwrap();
+        wtr.write_field("").unwrap();
+        wtr.write_record(Vec::<&str>::new()).unwrap();
+        wtr.write_record(Vec::<&str>::new()).unwrap();
+        wtr.write_record(&["", ""]).unwrap();
+        let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+        let last = if matches!(style, QuoteStyle::Never | QuoteStyle::Necessary) {
+            ","
+        } else {
+            "\"\",\"\""
+        };
+        assert_eq!(out, format!("\"\"\n\"\"\n\"\"\n{}\n", last));
+    }
 }

@@ -266,7 +266,6 @@ impl WriterBuilder {
             buf: Vec::new(),
             record_start: 0,
             fields_in_record: 0,
-            first_field_empty: false,
             first_len: None,
             header_done: false,
         }
@@ -330,7 +329,6 @@ pub struct Writer<W: Write> {
     buf: Vec<u8>,
     record_start: usize,
     fields_in_record: u64,
-    first_field_empty: bool,
     first_len: Option<u64>,
     header_done: bool,
 }
@@ -412,11 +410,11 @@ impl<W: Write> Writer<W> {
     /// assert_eq!(String::from_utf8(wtr.into_inner().unwrap()).unwrap(), "a,b\n");
     /// ```
     pub fn write_field<T: AsRef<[u8]>>(&mut self, field: T) -> Result<()> {
-        self.field(field.as_ref(), false);
+        self.field(field.as_ref());
         Ok(())
     }
 
-    fn field(&mut self, f: &[u8], only: bool) {
+    fn field(&mut self, f: &[u8]) {
         let delimiter = self.cfg.delimiter;
         let quote_style = self.cfg.quote_style;
         let quote = self.cfg.quote;
@@ -425,26 +423,20 @@ impl<W: Write> Writer<W> {
         let term = self.cfg.terminator;
         if self.fields_in_record > 0 {
             self.buf.push(delimiter);
-            self.first_field_empty = false;
-        } else {
-            self.first_field_empty = !only && f.is_empty() && quote_style == QuoteStyle::Necessary;
         }
         self.fields_in_record += 1;
         let needs = match quote_style {
             QuoteStyle::Always => true,
             QuoteStyle::Never => false,
             QuoteStyle::NonNumeric => !numeric(f),
-            QuoteStyle::Necessary => {
-                (only && f.is_empty())
-                    || f.iter().any(|b| {
-                        *b == delimiter
-                            || *b == quote
-                            || *b == b'\r'
-                            || *b == b'\n'
-                            || is_term(term, *b)
-                            || (!double_quote && *b == escape)
-                    })
-            }
+            QuoteStyle::Necessary => f.iter().any(|b| {
+                *b == delimiter
+                    || *b == quote
+                    || *b == b'\r'
+                    || *b == b'\n'
+                    || is_term(term, *b)
+                    || (!double_quote && *b == escape)
+            }),
         };
         if !needs {
             self.buf.extend_from_slice(f);
@@ -475,7 +467,6 @@ impl<W: Write> Writer<W> {
                 if e != n && !self.cfg.flexible {
                     self.buf.truncate(self.record_start);
                     self.fields_in_record = 0;
-                    self.first_field_empty = false;
                     return Err(Error {
                         kind: ErrorKind::UnequalLengths {
                             pos: None,
@@ -486,11 +477,11 @@ impl<W: Write> Writer<W> {
                 }
             }
         }
-        if self.fields_in_record == 1 && self.first_field_empty {
+        // (An empty field that is the only one: readers skip a blank line.)
+        if self.buf.len() == self.record_start {
             self.buf.push(self.cfg.quote);
             self.buf.push(self.cfg.quote);
         }
-        self.first_field_empty = false;
         match self.cfg.terminator {
             Terminator::CRLF => self.buf.extend_from_slice(b"\r\n"),
             Terminator::Any(t) => self.buf.push(t),
@@ -534,9 +525,8 @@ impl<W: Write> Writer<W> {
         T: AsRef<[u8]>,
     {
         let fields: Vec<T> = record.into_iter().collect();
-        let only = fields.len() == 1 && self.fields_in_record == 0;
         for f in fields.iter() {
-            self.field(f.as_ref(), only);
+            self.field(f.as_ref());
         }
         self.end()
     }
@@ -560,9 +550,8 @@ impl<W: Write> Writer<W> {
     /// assert_eq!(wtr.into_inner().unwrap(), b"a,b c\n".to_vec());
     /// ```
     pub fn write_byte_record(&mut self, record: &ByteRecord) -> Result<()> {
-        let only = record.len() == 1 && self.fields_in_record == 0;
         for f in record.iter() {
-            self.field(f, only);
+            self.field(f);
         }
         self.end()
     }

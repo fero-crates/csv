@@ -22,7 +22,11 @@ pub(crate) struct RecordReader<'de> {
 impl<'de> RecordReader<'de> {
     fn first_field(&self) -> std::result::Result<FieldReader<'de>, DeserializeError> {
         match self.rec.get(0) {
-            Some(b) => Ok(FieldReader { b, i: 0 }),
+            Some(b) => Ok(FieldReader {
+                b,
+                i: 0,
+                infer: true,
+            }),
             None => Err(derr(None, "no fields".to_string())),
         }
     }
@@ -332,6 +336,7 @@ impl<'de> SeqAccess<'de> for Fields<'de> {
         match seed.deserialize(FieldReader {
             b: self.rec.get(i).unwrap(),
             i,
+            infer: true,
         }) {
             Ok(x) => Ok(Some(x)),
             Err(e) => Err(at_field(e, i)),
@@ -363,6 +368,7 @@ impl<'de> MapAccess<'de> for Named<'de> {
         Ok(Some(seed.deserialize(FieldReader {
             b: self.headers.get(self.i).unwrap(),
             i: self.i,
+            infer: false,
         })?))
     }
 
@@ -375,6 +381,7 @@ impl<'de> MapAccess<'de> for Named<'de> {
         match seed.deserialize(FieldReader {
             b: self.rec.get(i).unwrap(),
             i,
+            infer: true,
         }) {
             Ok(x) => Ok(x),
             Err(e) => Err(at_field(e, i)),
@@ -395,6 +402,8 @@ impl<'de> MapAccess<'de> for Named<'de> {
 struct FieldReader<'de> {
     b: &'de [u8],
     i: usize,
+    // Whether deserialize_any looks for numbers and booleans (not in a name).
+    infer: bool,
 }
 
 impl<'de> FieldReader<'de> {
@@ -417,10 +426,32 @@ impl<'de> Deserializer<'de> for FieldReader<'de> {
         self,
         v: V,
     ) -> std::result::Result<V::Value, DeserializeError> {
-        match std::str::from_utf8(self.b) {
-            Ok(s) => v.visit_borrowed_str(s),
-            Err(_) => v.visit_borrowed_bytes(self.b),
+        let Ok(s) = std::str::from_utf8(self.b) else {
+            return v.visit_borrowed_bytes(self.b);
+        };
+        if self.infer {
+            if s == "true" || s == "false" {
+                return v.visit_bool(s == "true");
+            }
+            if s.bytes().any(|b| b.is_ascii_digit()) {
+                if let Ok(n) = s.parse::<u64>() {
+                    return v.visit_u64(n);
+                }
+                if let Ok(n) = s.parse::<i64>() {
+                    return v.visit_i64(n);
+                }
+                if let Ok(n) = s.parse::<u128>() {
+                    return v.visit_u128(n);
+                }
+                if let Ok(n) = s.parse::<i128>() {
+                    return v.visit_i128(n);
+                }
+                if let Ok(x) = s.parse::<f64>() {
+                    return v.visit_f64(x);
+                }
+            }
         }
+        v.visit_borrowed_str(s)
     }
 
     fn deserialize_bool<V: Visitor<'de>>(
@@ -624,7 +655,11 @@ impl<'de> Deserializer<'de> for FieldReader<'de> {
         self,
         v: V,
     ) -> std::result::Result<V::Value, DeserializeError> {
-        v.visit_borrowed_str(self.as_str()?)
+        // (A name that is not UTF-8 is one that no struct has.)
+        match std::str::from_utf8(self.b) {
+            Ok(s) => v.visit_borrowed_str(s),
+            Err(_) => v.visit_borrowed_bytes(self.b),
+        }
     }
 }
 
@@ -645,6 +680,7 @@ impl<'de> EnumAccess<'de> for UnitVariant<'de> {
         let v = seed.deserialize(FieldReader {
             b: self.b,
             i: self.i,
+            infer: false,
         })?;
         Ok((v, UnitOnly { i: self.i }))
     }
